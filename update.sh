@@ -458,6 +458,11 @@ instance = "Alacritty"
 columns = 255
 lines = 60
 
+[[keyboard.bindings]]
+key = "Return"
+mods = "Shift"
+chars = "\u001B\r"
+
 EOF
 fi
 

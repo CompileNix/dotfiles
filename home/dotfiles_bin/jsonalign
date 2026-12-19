@@ -1,0 +1,703 @@
+#!/usr/bin/env python3
+"""jsonalign: format JSON so humans can read and edit it comfortably.
+
+Style:
+  * Small containers collapse onto one line: { "a": 1, "b": [1, 2] }
+  * Keys inside an expanded object are column-aligned, values start in one column.
+  * Arrays of similar objects (or of equal-length arrays) become tables: one
+    row per element, every field lined up in columns, recursively.
+  * Long arrays of short scalars are packed into an aligned grid.
+  * Siblings stay consistent: if "settings" of one object must expand, the
+    "settings" of its sibling objects expand too.
+  * Blank lines separate multi-line entries near the top of the document.
+
+The data is never changed: key order, duplicate keys and the exact spelling of
+numbers and strings (escapes like \\u00e9 or \\/ stay as written) are preserved,
+and every output is re-parsed and compared with the input before it is printed
+or written. --ascii or --unescape rewrite string escapes on request.
+
+Comments (JSONC) are deliberately not supported, to keep the tool small and
+robust; a file with comments is reported and left untouched.
+
+Usage:
+  jsonalign [options] [FILE ...]      print formatted JSON (stdin if no FILE)
+  jsonalign -i FILE ...               rewrite files in place
+  jsonalign -c FILE ...               exit 1 if any file is not formatted
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+import unicodedata
+from collections import Counter, defaultdict
+
+__version__ = "1.1.0"
+
+COMMENT_NOTE = """\
+note: jsonalign does not support comments (JSONC), and that is a deliberate choice.
+  A formatter that merges, splits and realigns lines must keep every comment attached
+  to the right value; doing that reliably would roughly double the tool's size and add
+  many ways to lose or misplace a comment. jsonalign keeps a small, verifiable scope
+  instead and leaves files with comments untouched."""
+
+
+# --------------------------------------------------------------------------
+# Lossless parsing
+# --------------------------------------------------------------------------
+
+class Num:
+    """A number kept exactly as written (1.0, 1e3, huge ints, NaN, ...)."""
+
+    __slots__ = ("raw",)
+
+    def __init__(self, raw):
+        self.raw = raw
+
+    def __eq__(self, other):
+        return isinstance(other, Num) and other.raw == self.raw
+
+    def __hash__(self):
+        return hash(self.raw)
+
+    def __repr__(self):
+        return f"Num({self.raw})"
+
+
+class Str:
+    """A string kept exactly as written, quotes and escapes included."""
+
+    __slots__ = ("raw",)
+
+    def __init__(self, raw):
+        self.raw = raw
+
+    def __eq__(self, other):
+        return isinstance(other, Str) and other.raw == self.raw
+
+    def __hash__(self):
+        return hash(self.raw)
+
+    def __repr__(self):
+        return f"Str({self.raw})"
+
+    def value(self):
+        return json.loads(self.raw)
+
+
+class Obj(list):
+    """A JSON object as an ordered list of (key, value) pairs (keeps duplicates)."""
+
+    def __eq__(self, other):
+        return isinstance(other, Obj) and list.__eq__(self, other)
+
+    __hash__ = None
+
+
+class ParseError(ValueError):
+    def __init__(self, msg, text, pos):
+        self.msg = msg
+        self.lineno = text.count("\n", 0, pos) + 1
+        self.colno = pos - text.rfind("\n", 0, pos)
+        super().__init__(f"line {self.lineno}, column {self.colno}: {msg}")
+
+
+class CommentError(ParseError):
+    pass
+
+
+_STR_RE = re.compile(r'"[^"\\\x00-\x1f]*(?:\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})[^"\\\x00-\x1f]*)*"')
+_NUM_RE = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?")
+_HEX4_RE = re.compile(r"[0-9a-fA-F]{4}")
+_LITERALS = (("true", True), ("false", False), ("null", None),
+             ("NaN", Num("NaN")), ("Infinity", Num("Infinity")), ("-Infinity", Num("-Infinity")))
+
+
+class Parser:
+    """Strict JSON parser (accepts what Python's json module accepts) that keeps
+    numbers and strings as written. Raises CommentError when it meets a comment."""
+
+    def __init__(self, text):
+        self.s = text
+        self.i = 0
+
+    def parse(self):
+        self._ws()
+        v = self._value()
+        self._ws()
+        if self.i != len(self.s):
+            raise ParseError("Extra data", self.s, self.i)
+        return v
+
+    def _ws(self):
+        s, i, n = self.s, self.i, len(self.s)
+        while i < n and s[i] in " \t\n\r":
+            i += 1
+        if s.startswith("//", i) or s.startswith("/*", i):
+            raise CommentError("comment found", s, i)
+        self.i = i
+
+    def _expect(self, ch, msg):
+        if not self.s.startswith(ch, self.i):
+            raise ParseError(msg, self.s, self.i)
+        self.i += 1
+
+    def _value(self):
+        s, i = self.s, self.i
+        if i >= len(s):
+            raise ParseError("Expecting value", s, i)
+        c = s[i]
+        if c == "{":
+            return self._object()
+        if c == "[":
+            return self._array()
+        if c == '"':
+            return self._string()
+        for lit, val in _LITERALS:
+            if s.startswith(lit, i):
+                self.i = i + len(lit)
+                return Num(lit) if isinstance(val, Num) else val
+        m = _NUM_RE.match(s, i)
+        if m:
+            self.i = m.end()
+            return Num(m.group())
+        raise ParseError("Expecting value", s, i)
+
+    def _object(self):
+        self.i += 1
+        pairs = Obj()
+        self._ws()
+        if self.s.startswith("}", self.i):
+            self.i += 1
+            return pairs
+        while True:
+            if not self.s.startswith('"', self.i):
+                raise ParseError("Expecting property name enclosed in double quotes", self.s, self.i)
+            key = self._string()
+            self._ws()
+            self._expect(":", "Expecting ':' delimiter")
+            self._ws()
+            pairs.append((key, self._value()))
+            self._ws()
+            if self.s.startswith(",", self.i):
+                self.i += 1
+                self._ws()
+                continue
+            self._expect("}", "Expecting ',' delimiter")
+            return pairs
+
+    def _array(self):
+        self.i += 1
+        items = []
+        self._ws()
+        if self.s.startswith("]", self.i):
+            self.i += 1
+            return items
+        while True:
+            items.append(self._value())
+            self._ws()
+            if self.s.startswith(",", self.i):
+                self.i += 1
+                self._ws()
+                continue
+            self._expect("]", "Expecting ',' delimiter")
+            return items
+
+    def _string(self):
+        s, start = self.s, self.i
+        m = _STR_RE.match(s, start)
+        if m:
+            self.i = m.end()
+            return Str(m.group())
+        j = start + 1  # locate the problem for a precise message
+        while j < len(s):
+            c = s[j]
+            if c == '"':
+                break
+            if c == "\\":
+                nxt = s[j + 1:j + 2]
+                if nxt == "u":
+                    if not _HEX4_RE.fullmatch(s[j + 2:j + 6]):
+                        raise ParseError("Invalid \\uXXXX escape", s, j)
+                    j += 6
+                    continue
+                if nxt and nxt in '"\\/bfnrt':
+                    j += 2
+                    continue
+                raise ParseError("Invalid \\escape", s, j)
+            if c < " ":
+                raise ParseError("Invalid control character in string", s, j)
+            j += 1
+        raise ParseError("Unterminated string", s, start)
+
+
+def parse(text):
+    return Parser(text).parse()
+
+
+def canonical(v):
+    """Comparable form of a parsed document with strings compared by value."""
+    if isinstance(v, Obj):
+        return ("obj", tuple((canonical(k), canonical(x)) for k, x in v))
+    if isinstance(v, list):
+        return ("arr", tuple(canonical(x) for x in v))
+    if isinstance(v, Str):
+        return ("str", v.value())
+    if isinstance(v, Num):
+        return ("num", v.raw)
+    return ("lit", v)
+
+
+def is_container(v):
+    return isinstance(v, list)  # Obj is a list subclass
+
+
+def display_width(s):
+    if s.isascii():
+        return len(s)
+    w = 0
+    for ch in s:
+        if unicodedata.combining(ch):
+            continue
+        w += 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+    return w
+
+
+def ljust(s, width):
+    return s + " " * (width - display_width(s))
+
+
+def rjust(s, width):
+    return " " * (width - display_width(s)) + s
+
+
+# --------------------------------------------------------------------------
+# Formatter
+# --------------------------------------------------------------------------
+
+class Formatter:
+    def __init__(
+        self,
+        indent=2,
+        width=120,
+        inline_width=88,
+        max_depth=3,
+        blank_depth=1,
+        key_pad=20,
+        grid_item=20,
+        strings="preserve",
+    ):
+        if strings not in ("preserve", "ascii", "unescape"):
+            raise ValueError(f"unknown strings mode: {strings}")
+        self.indent = indent
+        self.width = width
+        self.inline_width = inline_width
+        self.max_depth = max_depth
+        self.blank_depth = blank_depth
+        self.key_pad = key_pad
+        self.grid_item = grid_item
+        self.strings = strings
+        self._text_cache = {}
+
+    # ---- entry point -----------------------------------------------------
+
+    def format(self, data):
+        self._inline_cache = {}
+        self._depth_cache = {}
+        self._forced = set()
+        self._blocked = set()
+        self._mark_consistency(data)
+        self._mark_blocked(data)
+        if is_container(data) and data:
+            lines = self._expand(data, 0)  # the document root always expands
+        else:
+            lines = [self._inline(data)]
+        return "\n".join(lines) + "\n"
+
+    # ---- small helpers ---------------------------------------------------
+
+    def _ind(self, level):
+        return " " * (self.indent * level)
+
+    def _str(self, s):
+        """Text of a Str: as written, or re-escaped in ascii/unescape mode."""
+        if self.strings == "preserve":
+            return s.raw
+        out = self._text_cache.get(s.raw)
+        if out is None:
+            out = json.dumps(s.value(), ensure_ascii=self.strings == "ascii")
+            try:
+                out.encode("utf-8")
+            except UnicodeEncodeError:  # lone surrogate: only representable as an escape
+                out = s.raw
+            self._text_cache[s.raw] = out
+        return out
+
+    def _scalar(self, v):
+        if isinstance(v, Num):
+            return v.raw
+        if isinstance(v, Str):
+            return self._str(v)
+        return json.dumps(v)
+
+    def _inline(self, v):
+        if not is_container(v):
+            return self._scalar(v)
+        key = id(v)
+        s = self._inline_cache.get(key)
+        if s is None:
+            if isinstance(v, Obj):
+                s = ("{ " + ", ".join(f"{self._str(k)}: {self._inline(x)}" for k, x in v) + " }") if v else "{}"
+            else:
+                s = ("[" + ", ".join(self._inline(x) for x in v) + "]") if v else "[]"
+            self._inline_cache[key] = s
+        return s
+
+    def _depth(self, v):
+        if not is_container(v) or not v:
+            return 0
+        key = id(v)
+        d = self._depth_cache.get(key)
+        if d is None:
+            vals = (x for _, x in v) if isinstance(v, Obj) else v
+            d = 1 + max(self._depth(x) for x in vals)
+            self._depth_cache[key] = d
+        return d
+
+    def _too_big(self, v):
+        return (
+            self._depth(v) > self.max_depth
+            or display_width(self._inline(v)) > self.inline_width
+        )
+
+    def _fits_inline(self, v, col, trailing):
+        if not is_container(v) or not v:
+            return True
+        if id(v) in self._blocked or self._too_big(v):
+            return False
+        return col + display_width(self._inline(v)) + trailing <= self.width
+
+    @staticmethod
+    def _children(v):
+        if isinstance(v, Obj):
+            return [x for _, x in v]
+        if isinstance(v, list):
+            return list(v)
+        return []
+
+    # ---- sibling consistency --------------------------------------------
+
+    def _mark_consistency(self, v):
+        """If one sibling object's value under key K cannot be inlined, force
+        the same key of every other sibling object to expand as well."""
+        children = self._children(v)
+        for c in children:
+            self._mark_consistency(c)
+        objs = [c for c in children if isinstance(c, Obj)]
+        if len(objs) < 2:
+            return
+        groups = defaultdict(list)
+        for o in objs:
+            for k, x in o:
+                if is_container(x) and x:
+                    groups[k].append(x)
+        for xs in groups.values():
+            if len(xs) >= 2 and any(id(x) in self._forced or self._too_big(x) for x in xs):
+                self._forced.update(id(x) for x in xs)
+
+    def _mark_blocked(self, v):
+        """A container is blocked from inlining if it, or anything inside it, is forced."""
+        blocked = id(v) in self._forced
+        for c in self._children(v):
+            if self._mark_blocked(c):
+                blocked = True
+        if blocked and is_container(v):
+            self._blocked.add(id(v))
+        return blocked
+
+    # ---- aligned (tabular) inline rendering ------------------------------
+
+    def _aligned(self, values):
+        """Render values that will sit one per row in a column, so that their
+        inner structure lines up. Returns (strings, is_table)."""
+        if len(values) >= 2:
+            if all(isinstance(v, Obj) and v for v in values):
+                rows = self._obj_table(values)
+                if rows is not None:
+                    return rows, True
+            elif all(type(v) is list and v for v in values):
+                rows = self._arr_table(values)
+                if rows is not None:
+                    return rows, True
+        return [self._inline(v) for v in values], False
+
+    def _obj_table(self, rows):
+        seqs = [[k for k, _ in r] for r in rows]
+        if any(len(set(s)) != len(s) for s in seqs):
+            return None  # duplicate keys: no table
+        order = list(Counter(tuple(s) for s in seqs).most_common(1)[0][0])
+        for s in seqs:
+            for k in s:
+                if k not in order:
+                    order.append(k)
+        pos = {k: i for i, k in enumerate(order)}
+        compat = [
+            i for i, s in enumerate(seqs)
+            if all(pos[a] < pos[b] for a, b in zip(s, s[1:])) and 2 * len(s) >= len(order)
+        ]
+        if len(compat) < 2:
+            return None
+        dicts = {i: dict(rows[i]) for i in compat}
+        cols = [k for k in order if any(k in dicts[i] for i in compat)]
+        cells = {i: [] for i in compat}
+        for j, k in enumerate(cols):
+            have = [i for i in compat if k in dicts[i]]
+            vals, _ = self._aligned([dicts[i][k] for i in have])
+            kq = self._str(k)
+            texts = {}
+            for i, s in zip(have, vals):
+                more = any(c in dicts[i] for c in cols[j + 1:])
+                texts[i] = f"{kq}: {s}" + ("," if more else "")
+            w = max(display_width(t) for t in texts.values())
+            for i in compat:
+                cells[i].append(ljust(texts.get(i, ""), w))
+        return [
+            ("{ " + " ".join(cells[i]) + " }") if i in cells else self._inline(r)
+            for i, r in enumerate(rows)
+        ]
+
+    def _arr_table(self, rows):
+        n = len(rows[0])
+        if any(len(r) != n for r in rows):
+            return None
+        cells = [[] for _ in rows]
+        for j in range(n):
+            col = [r[j] for r in rows]
+            vals, _ = self._aligned(col)
+            numeric = all(isinstance(x, Num) for x in col)
+            w = max(display_width(s) for s in vals)
+            comma = "," if j < n - 1 else ""
+            for i, s in enumerate(vals):
+                cells[i].append(rjust(s, w) + comma if numeric else ljust(s + comma, w + len(comma)))
+        return ["[" + " ".join(c) + "]" for c in cells]
+
+    # ---- block rendering --------------------------------------------------
+
+    def _expand(self, v, level):
+        if isinstance(v, Obj):
+            return self._expand_obj(v, level)
+        return self._expand_arr(v, level)
+
+    def _key_target(self, keys):
+        """Width to pad keys to; outliers needing more than key_pad are left out."""
+        lens = sorted(display_width(k) for k in keys)
+        while lens[-1] - lens[0] > self.key_pad:
+            lens.pop()
+        return lens[-1]
+
+    def _expand_obj(self, v, level):
+        ind = self._ind(level + 1)
+        keys = [self._str(k) for k, _ in v]
+        n = len(v)
+
+        # Pass 1: decide which values collapse, assuming the widest padding.
+        target = self._key_target(keys)
+        inline = []
+        for i, ((_, x), kq) in enumerate(zip(v, keys)):
+            pad = max(display_width(kq), target) + 1
+            inline.append(self._fits_inline(x, len(ind) + pad + 1, 1 if i < n - 1 else 0))
+
+        # Blank lines split the entries into groups; keys align within a group.
+        blank = [
+            i > 0 and level <= self.blank_depth and not (inline[i] and inline[i - 1])
+            for i in range(n)
+        ]
+        groups, start = [], 0
+        for i in range(1, n + 1):
+            if i == n or blank[i]:
+                groups.append(range(start, i))
+                start = i
+
+        out = ["{"]
+        for g in groups:
+            if g.start:
+                out.append("")
+            target = self._key_target([keys[i] for i in g])
+            for i in g:
+                kq, x = keys[i], v[i][1]
+                kc = kq + ":"
+                if inline[i]:
+                    padded = ljust(kc, target + 1) if display_width(kq) <= target else kc
+                    lines = [ind + padded + " " + self._inline(x)]
+                else:
+                    sub = self._expand(x, level + 1)
+                    lines = [ind + kc + " " + sub[0]] + sub[1:]
+                if i < n - 1:
+                    lines[-1] += ","
+                out.extend(lines)
+        out.append(self._ind(level) + "}")
+        return out
+
+    def _expand_arr(self, v, level):
+        ind = self._ind(level + 1)
+        close = self._ind(level) + "]"
+        n = len(v)
+
+        # Table: similar containers, one aligned row each.
+        if n >= 2 and all(
+            is_container(x) and x and id(x) not in self._blocked and self._depth(x) <= self.max_depth
+            for x in v
+        ):
+            rows, is_table = self._aligned(v)
+            if is_table and all(len(ind) + display_width(r) + 1 <= self.width for r in rows):
+                body = [ind + r + ("," if i < n - 1 else "") for i, r in enumerate(rows)]
+                return ["["] + body + [close]
+
+        # Grid: many short scalars packed into aligned columns.
+        if n >= 2 and not any(is_container(x) for x in v):
+            items = [self._scalar(x) for x in v]
+            w = max(display_width(s) for s in items)
+            if w <= self.grid_item:
+                numeric = all(isinstance(x, Num) for x in v)
+                per_line = max(1, (self.width - len(ind) + 1) // (w + 2))
+                cells = []
+                for i, s in enumerate(items):
+                    comma = "," if i < n - 1 else ""
+                    cells.append(rjust(s, w) + comma if numeric else ljust(s + comma, w + 1))
+                body = [
+                    (ind + " ".join(cells[i:i + per_line])).rstrip()
+                    for i in range(0, n, per_line)
+                ]
+                return ["["] + body + [close]
+
+        # One element per line.
+        out = ["["]
+        for i, x in enumerate(v):
+            trailing = 1 if i < n - 1 else 0
+            if self._fits_inline(x, len(ind), trailing):
+                lines = [ind + self._inline(x)]
+            else:
+                sub = self._expand(x, level + 1)
+                lines = [ind + sub[0]] + sub[1:]
+            if trailing:
+                lines[-1] += ","
+            out.extend(lines)
+        out.append(close)
+        return out
+
+
+def format_text(text, fmt):
+    """Parse, format and verify. Raises ParseError (CommentError for comments)
+    on invalid input."""
+    try:
+        data = parse(text)
+        out = fmt.format(data)
+        back = parse(out)
+    except RecursionError:
+        raise ValueError("nesting too deep") from None
+    # Safety net: never emit changed data. Strings must match as written,
+    # or by value when a strings mode rewrites escapes on purpose.
+    same = back == data if fmt.strings == "preserve" else canonical(back) == canonical(data)
+    if not same:
+        raise RuntimeError("internal error: formatted output does not match input data")
+    return out
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+
+def write_in_place(path, content):
+    real = os.path.realpath(path)  # keep symlinks intact, write their target
+    d = os.path.dirname(real)
+    fd, tmp = tempfile.mkstemp(prefix=".jsonalign-", dir=d)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        shutil.copymode(real, tmp)
+        os.replace(tmp, real)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        prog="jsonalign",
+        description="Format JSON for humans: aligned keys and tables, small containers collapsed.",
+    )
+    ap.add_argument("files", nargs="*", metavar="FILE", help="files to format ('-' or none: stdin)")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("-i", "--in-place", action="store_true", help="rewrite files in place")
+    mode.add_argument("-c", "--check", action="store_true", help="exit 1 if a file would change")
+    ap.add_argument("--indent", type=int, default=2, metavar="N", help="spaces per level (default 2)")
+    ap.add_argument("--width", type=int, default=120, metavar="N", help="hard line width (default 120)")
+    ap.add_argument("--inline-width", type=int, default=88, metavar="N",
+                    help="max length of a collapsed container (default 88)")
+    ap.add_argument("--max-depth", type=int, default=3, metavar="N",
+                    help="max nesting inside a collapsed container (default 3)")
+    ap.add_argument("--blank-depth", type=int, default=1, metavar="N",
+                    help="blank lines between multi-line entries down to this level; -1 disables (default 1)")
+    ap.add_argument("--key-pad", type=int, default=20, metavar="N",
+                    help="max padding added to align a key; longer outliers are not aligned (default 20)")
+    strings = ap.add_mutually_exclusive_group()
+    strings.add_argument("--ascii", dest="strings", action="store_const", const="ascii",
+                         help="rewrite strings with every non-ASCII character escaped (\\u00e9)")
+    strings.add_argument("--unescape", dest="strings", action="store_const", const="unescape",
+                         help="rewrite strings with escapes decoded where possible (\\u00e9 becomes é)")
+    ap.set_defaults(strings="preserve")
+    ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    args = ap.parse_args(argv)
+
+    fmt = Formatter(
+        indent=args.indent,
+        width=args.width,
+        inline_width=args.inline_width,
+        max_depth=args.max_depth,
+        blank_depth=args.blank_depth,
+        key_pad=args.key_pad,
+        strings=args.strings,
+    )
+    files = args.files or ["-"]
+    if args.in_place and "-" in files:
+        ap.error("--in-place needs file arguments")
+    if not (args.in_place or args.check) and len(files) > 1:
+        ap.error("several files need --in-place or --check")
+
+    status = 0
+    saw_comments = False
+    for path in files:
+        name = "<stdin>" if path == "-" else path
+        try:
+            if path == "-":
+                text = sys.stdin.read()
+            else:
+                with open(path, encoding="utf-8-sig") as f:
+                    text = f.read()
+            out = format_text(text, fmt)
+        except (OSError, ValueError, RuntimeError) as e:
+            print(f"jsonalign: {name}: {e}", file=sys.stderr)
+            saw_comments = saw_comments or isinstance(e, CommentError)
+            status = 2
+            continue
+        if args.check:
+            if out != text:
+                print(f"would reformat {name}")
+                status = max(status, 1)
+        elif args.in_place:
+            if out != text:
+                write_in_place(path, out)
+                print(f"reformatted {name}", file=sys.stderr)
+        else:
+            sys.stdout.write(out)
+    if saw_comments:
+        print(COMMENT_NOTE, file=sys.stderr)
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())

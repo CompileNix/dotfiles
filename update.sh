@@ -573,6 +573,25 @@ fi
 if [ ! -f "$HOME/.ssh/config" ]; then
 echo "create default ~/.ssh/config"
 mkdir -p $HOME/.ssh
+
+# Post-quantum key exchange first, the older ones as a fallback. ssh rejects the
+# whole config when it does not know a name, so write only those it knows.
+ssh_kex_known="$(ssh -Q kex 2>/dev/null)"
+ssh_kex=""
+for name in \
+    mlkem1024nistp384-sha384 \
+    mlkem768x25519-sha256 \
+    sntrup761x25519-sha512 \
+    sntrup761x25519-sha512@openssh.com \
+    curve25519-sha256 \
+    curve25519-sha256@libssh.org \
+    diffie-hellman-group-exchange-sha256
+do
+    if grep -qxF "$name" <<< "$ssh_kex_known"; then
+        ssh_kex="${ssh_kex:+$ssh_kex,}$name"
+    fi
+done
+
 cat << EOF | tee $HOME/.ssh/config >/dev/null
 # vim: sw=4 et
 
@@ -580,7 +599,7 @@ ForwardAgent yes
 VerifyHostKeyDNS yes
 HashKnownHosts no
 Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr
-KexAlgorithms curve25519-sha256@libssh.org,diffie-hellman-group-exchange-sha256
+${ssh_kex:+KexAlgorithms $ssh_kex}
 MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com,umac-128-etm@openssh.com,hmac-sha2-512,hmac-sha2-256,umac-128@openssh.com
 HostKeyAlgorithms ssh-ed25519-cert-v01@openssh.com,ssh-rsa-cert-v01@openssh.com,ssh-ed25519,rsa-sha2-512,ssh-rsa
 PubkeyAcceptedKeyTypes ssh-ed25519-cert-v01@openssh.com,ssh-rsa-cert-v01@openssh.com,ssh-ed25519,rsa-sha2-512,ssh-rsa

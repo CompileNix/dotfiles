@@ -1,0 +1,1909 @@
+#!/usr/bin/env python3
+"""llm-metrics: live LLM inference metrics from docker compose service logs.
+
+Follows the logs of an LLM inference service (any docker compose project on
+this host, found by its compose labels and image), parses them with an engine
+specific parser and shows a live dashboard: current request, throughput,
+prompt/decode speed, latencies, speculative draft acceptance, cache hits,
+context use, recent requests, HTTP status counts, warnings and GPU state.
+
+Engines: llamacpp, ollama (per-request timings from the log) and vllm (stats
+from the log, plus exact latency histograms from the container's Prometheus
+endpoint /metrics, polled live; disable with --no-metrics).
+
+Usage examples:
+    llm-metrics                         # auto: follow the running LLM tenant
+    llm-metrics -s llamacpp --since 2h  # replay the last 2h, then follow
+    llm-metrics --summary --since 24h   # print a summary of the history, exit
+    llm-metrics --stream                # one line per event, no dashboard
+    llm-metrics --file saved.log -e llamacpp --summary
+
+Keys in the dashboard: q quit, c clear stats, p pause/resume screen.
+
+Adding an engine
+----------------
+Subclass `Engine`, set `name`, `image_pattern` and `default_services`, and
+implement `parse(msg, ts)`, which turns one log message into a list of
+normalised events (see the "Events" section). Decorate it with
+`@register`. An engine that embeds another one can subclass it (see Ollama,
+which reuses the llama.cpp slot parser). The dashboard, summary and stream output only work on the
+events, so a new engine needs no UI code. Emit only the events your engine's
+logs support; sections without data are hidden.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import queue
+import re
+import select
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import termios
+import threading
+import time
+import tty
+import urllib.request
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+
+
+# --------------------------------------------------------------------------
+# Events: the normalised vocabulary every engine parser produces.
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class Meta:
+    """Static or slowly changing facts: model, ctx size, status, ..."""
+    key: str
+    value: str
+
+
+@dataclass
+class ReqStart:
+    rid: str
+
+
+@dataclass
+class ReqEnd:
+    """A request ended without usable timings (cancelled, aborted)."""
+    rid: str
+
+
+@dataclass
+class ReqProgress:
+    """A running request reports progress (tokens generated so far)."""
+    rid: str
+    gen_tokens: int
+    tps: float | None = None         # average decode t/s of this request
+    tps_recent: float | None = None  # short window decode t/s
+
+
+@dataclass
+class ReqDone:
+    """A finished request. Unknown fields stay None."""
+    rid: str
+    prompt_tokens: int | None = None
+    prompt_ms: float | None = None
+    gen_tokens: int | None = None
+    gen_ms: float | None = None
+    ctx_tokens: int | None = None      # context occupied after the request
+    draft_accepted: int | None = None
+    draft_generated: int | None = None
+    cache_reuse: float | None = None   # 0..1 share of cached prompt reused
+    truncated: bool = False
+    ts: float = 0.0
+
+    @property
+    def prompt_tps(self):
+        if self.prompt_tokens and self.prompt_ms:
+            return self.prompt_tokens / (self.prompt_ms / 1000)
+        return None
+
+    @property
+    def gen_tps(self):
+        if self.gen_tokens and self.gen_ms:
+            return self.gen_tokens / (self.gen_ms / 1000)
+        return None
+
+    @property
+    def total_ms(self):
+        if self.prompt_ms is None and self.gen_ms is None:
+            return None
+        return (self.prompt_ms or 0) + (self.gen_ms or 0)
+
+
+@dataclass
+class Sample:
+    """A point of a time series, e.g. gen_tps or prompt_tps."""
+    name: str
+    value: float
+
+
+@dataclass
+class Gauge:
+    """Latest value of an engine reported quantity (running reqs, KV %)."""
+    name: str
+    value: float
+    unit: str = ""
+
+
+@dataclass
+class Count:
+    """Increment a counter (http requests, errors, cache evictions)."""
+    name: str
+    inc: int = 1
+
+
+@dataclass
+class Http:
+    """One HTTP request seen in the access log (method other than GET)."""
+    endpoint: str
+    status: int
+
+
+@dataclass
+class LogMsg:
+    level: str  # "W" or "E"
+    text: str
+
+
+# --------------------------------------------------------------------------
+# Engines
+# --------------------------------------------------------------------------
+
+ENGINES: dict[str, type["Engine"]] = {}
+
+
+def register(cls):
+    ENGINES[cls.name] = cls
+    return cls
+
+
+class Engine:
+    name = "base"
+    image_pattern = r"$^"          # regex matched against the container image
+    default_services: tuple = ()   # compose service names to try in auto mode
+    session_label = "Session"
+
+    def parse(self, msg: str, ts: float) -> list:
+        raise NotImplementedError
+
+    # Optional hooks:
+    #   metrics_url(info) -> str | None: a pull endpoint (e.g. Prometheus) of
+    #       the container; info has 'ips', 'cmd', 'network_mode'.
+    #   ingest_metrics(text, ts) -> list[events]: called with each fetch.
+    #   aggregate(state, now, window) -> [(title, agg dict, source)]: own
+    #       stats columns instead of summarize() over ReqDone events. The
+    #       agg dict uses the keys of STAT_ROWS.
+    def metrics_url(self, info):
+        return None
+
+    def ingest_metrics(self, text, ts):
+        return []
+
+
+@register
+class LlamaCpp(Engine):
+    """llama.cpp server (llama-server), verbosity >= 3 slot logging.
+
+    Reference lines (b13186):
+      ... I srv    load_model: loading model '/models/x.gguf'
+      ... I srv    load_model: initializing, n_slots = 1, n_ctx_slot = 131072, ...
+      ... I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.997 (> 0.100 thold), f_keep = 1.000
+      ... I slot launch_slot_: id  0 | task 650 | processing task, is_child = 0
+      ... I slot print_timing: id  0 | task 853 | n_gen =    463, tg = 153.57 t/s, tg_3s = 153.90 t/s
+      ... I slot print_timing: id  0 | task 650 | prompt eval time =  106.54 ms /    29 tokens (...)
+      ... I slot print_timing: id  0 | task 650 |        eval time =   23.37 ms /     3 tokens (...)
+      ... I slot print_timing: id  0 | task 650 | draft acceptance = 0.33333 (    1 accepted /     3 generated), mean len =  2.00
+      ... I slot      release: id  0 | task 650 | stop processing: n_tokens = 31, truncated = 0
+    """
+
+    name = "llamacpp"
+    image_pattern = r"llama[.\-_]?cpp"
+    default_services = ("llamacpp",)
+
+    _hdr = re.compile(r"^\s*[\d.]+\s+([IWEDT])\s+(\S+)\s+(.*)$")
+    _slot = re.compile(r"id\s+(\d+)\s*\|\s*task\s+(-?\d+)\s*\|\s*(.*)$")
+    _num = r"([\d.]+)"
+
+    re_progress = re.compile(r"n_gen\s*=\s*(\d+),\s*tg\s*=\s*([\d.]+)\s*t/s(?:,\s*tg_3s\s*=\s*([\d.]+))?")
+    re_prompt = re.compile(r"^prompt eval time\s*=\s*([\d.]+)\s*ms\s*/\s*(\d+)\s*tokens")
+    re_eval = re.compile(r"^eval time\s*=\s*([\d.]+)\s*ms\s*/\s*(\d+)\s*tokens")
+    re_draft = re.compile(r"draft acceptance\s*=\s*[\d.]+\s*\(\s*(\d+)\s*accepted\s*/\s*(\d+)\s*generated")
+    re_release = re.compile(r"stop processing:\s*n_tokens\s*=\s*(\d+),\s*truncated\s*=\s*(\d+)")
+    re_fkeep = re.compile(r"f_keep\s*=\s*([\d.]+)")
+    re_init = re.compile(r"n_slots\s*=\s*(\d+),\s*n_ctx_slot\s*=\s*(\d+)")
+    re_model = re.compile(r"loading model '([^']+)'")
+    re_draft_model = re.compile(r"loading draft model '([^']+)'")
+
+    def __init__(self):
+        self.pending: dict[str, ReqDone] = {}   # task id -> partial record
+        self.slot_task: dict[str, str] = {}     # slot id -> task id
+        self.slot_keep: dict[str, float] = {}   # slot id -> f_keep of select
+
+    def parse(self, msg, ts):
+        m = self._hdr.match(msg)
+        if not m:
+            return []
+        level, _cat, rest = m.groups()
+        return self.parse_body(level, rest, ts)
+
+    def parse_body(self, level, rest, ts):
+        """Parse a llama-server message after its 'uptime level category' header.
+
+        Reused by engines that embed llama-server with other log prefixes.
+        """
+        out = []
+        if level in ("W", "E"):
+            if "making room for prompt cache" in rest:
+                out.append(Count("cache evictions"))
+            elif (cm := re.search(r"cancel task, id_task = (\d+)", rest)):
+                task = cm.group(1)
+                out.append(Count("cancelled tasks"))
+                if self.pending.pop(task, None) is not None:
+                    out.append(ReqEnd(task))
+                for sl, t in list(self.slot_task.items()):
+                    if t == task:
+                        del self.slot_task[sl]
+                return out
+            else:
+                out.append(LogMsg(level, rest.strip()))
+                if level == "E":
+                    out.append(Count("errors"))
+
+        sm = self._slot.search(rest)
+        if sm:
+            slot, task, body = sm.groups()
+            body = body.strip()
+            if body.startswith("selected slot"):
+                k = self.re_fkeep.search(body)
+                if k:
+                    self.slot_keep[slot] = float(k.group(1))
+            elif body.startswith("new prompt") and (k := re.search(r"n_ctx_slot\s*=\s*(\d+)", body)):
+                out.append(Meta("ctx per slot", k.group(1)))
+            elif body.startswith("processing task"):
+                old = self.slot_task.get(slot)
+                if old is not None and old != task and self.pending.pop(old, None) is not None:
+                    out.append(ReqEnd(old))  # slot reused: the old task is gone
+                self.slot_task[slot] = task
+                rec = ReqDone(rid=task, cache_reuse=self.slot_keep.pop(slot, None))
+                self.pending[task] = rec
+                out.append(ReqStart(task))
+            elif (p := self.re_progress.search(body)):
+                n, tg, tg3 = p.groups()
+                out.append(ReqProgress(task, int(n), float(tg), float(tg3) if tg3 else None))
+                if tg3:
+                    out.append(Sample("gen_tps", float(tg3)))
+            elif (p := self.re_prompt.search(body)):
+                rec = self.pending.setdefault(task, ReqDone(rid=task))
+                rec.prompt_ms, rec.prompt_tokens = float(p.group(1)), int(p.group(2))
+            elif (p := self.re_eval.search(body)):
+                rec = self.pending.setdefault(task, ReqDone(rid=task))
+                rec.gen_ms, rec.gen_tokens = float(p.group(1)), int(p.group(2))
+            elif (p := self.re_draft.search(body)):
+                rec = self.pending.setdefault(task, ReqDone(rid=task))
+                rec.draft_accepted, rec.draft_generated = int(p.group(1)), int(p.group(2))
+            elif (p := self.re_release.search(body)):
+                rec = self.pending.pop(task, None)
+                self.slot_task.pop(slot, None)
+                if rec is None or (rec.gen_tokens is None and rec.prompt_tokens is None):
+                    return out  # replay started mid-request: no usable data
+                rec.ctx_tokens = int(p.group(1))
+                rec.truncated = p.group(2) != "0"
+                rec.ts = ts
+                out.append(rec)
+                if rec.prompt_tps:
+                    out.append(Sample("prompt_tps", rec.prompt_tps))
+                if rec.gen_tps and (rec.gen_tokens or 0) >= 16:
+                    out.append(Sample("gen_tps", rec.gen_tps))
+            return out
+
+        if (p := self.re_model.search(rest)):
+            out += [Meta("model", os.path.basename(p.group(1))), Meta("status", "loading")]
+        elif (p := self.re_draft_model.search(rest)):
+            out.append(Meta("draft model", os.path.basename(p.group(1))))
+        elif (p := self.re_init.search(rest)):
+            out += [Meta("slots", p.group(1)), Meta("ctx per slot", p.group(2))]
+        elif "model loaded" in rest:
+            out.append(Meta("status", "ready"))
+        elif "listening on" in rest:
+            out.append(Meta("listen", rest.split("listening on", 1)[1].strip()))
+        return out
+
+
+@register
+class Ollama(LlamaCpp):
+    """Ollama (>= 0.40, llama-server runner). Ollama starts one llama-server per
+    loaded model with --no-log-prefix, so its slot lines arrive without the
+    llama.cpp level header, interleaved with ollama's own logfmt lines and the
+    GIN access log.
+
+    Reference lines (0.40.16):
+      time=... level=INFO source=routes.go:2536 msg="Listening on [::]:11434 (version 0.40.16)"
+      time=... level=INFO source=llama_server.go:467 msg="starting llama-server" cmd="... -c 262144 -np 1 ..."
+      time=... level=INFO source=llama_server.go:1418 msg="llama-server started in 5.26 seconds"
+      time=... level=INFO source=images.go:431 msg="template selection" model=registry.ollama.ai/library/gemma4:26b-a4b-it-q8_0 ...
+      time=... level=INFO source=sched.go:775 msg="loaded runners" count=2
+      time=... level=INFO source=sched.go:589 msg="llama-server model predicted to exceed available memory, evicting" ...
+      slot launch_slot_: id  0 | task 0 | processing task, is_child = 0
+      slot print_timing: id  0 | task 0 | prompt eval time =    1351.13 ms / 10884 tokens (...)
+      [GIN] 2026/12/10 - 08:36:18 | 200 |   14.36s |      172.18.0.3 | POST     "/v1/chat/completions"
+
+    Limitation: with several models loaded, the slot lines do not say which
+    model served a request, and task ids of different runners can collide
+    when requests run on two models at the same time.
+    """
+
+    name = "ollama"
+    image_pattern = r"ollama"
+    default_services = ("ollama",)
+
+    re_logfmt = re.compile(r'^time=\S+\s+level=(\w+)\s+source=\S+\s+msg="((?:[^"\\]|\\.)*)"\s*(.*)$')
+    re_attr = re.compile(r'(\w+)=("(?:[^"\\]|\\.)*"|\S+)')
+    re_gin = re.compile(r'^\[GIN\]\s.*?\|\s*(\d{3})\s*\|\s*([\w.µ]+)\s*\|.*?\|\s*(\w+)\s+"([^"]+)"')
+    re_llama_hdr = re.compile(r"^(slot|srv|cmn|common\w*|llama\w*|load\w*)\s+(.*)$")
+
+    def __init__(self):
+        super().__init__()
+        self.models: list[str] = []
+
+    def parse(self, msg, ts):
+        m = self.re_logfmt.match(msg)
+        if m:
+            return self.parse_ollama(m.group(1), m.group(2), dict(
+                (k, v.strip('"')) for k, v in self.re_attr.findall(m.group(3))))
+        g = self.re_gin.match(msg)
+        if g:
+            code, _dur, method, path = g.groups()
+            if method != "GET":
+                return [Http(path.split("?", 1)[0], int(code))]
+            return []
+        h = self.re_llama_hdr.match(msg)
+        if h:
+            evs = self.parse_body("I", h.group(2), ts)
+            # 'listening on' is the runner's internal port, not ollama's API
+            return [e for e in evs if not (isinstance(e, Meta) and e.key == "listen")]
+        return []
+
+    def parse_ollama(self, level, msg, attrs):
+        out = []
+        if level in ("WARN", "ERROR"):
+            extra = " ".join(f"{k}={v}" for k, v in attrs.items() if k in ("error", "model", "status"))
+            out.append(LogMsg("W" if level == "WARN" else "E", f"{msg} {extra}".strip()))
+            if level == "ERROR":
+                out.append(Count("errors"))
+        if msg.startswith("Listening on") and (v := re.search(r"version ([\w.\-]+)", msg)):
+            out.append(Meta("version", v.group(1)))
+        elif msg == "starting llama-server":
+            out += [Meta("status", "loading model"), Count("model loads")]
+            if (c := re.search(r"\s-c\s+(\d+)", attrs.get("cmd", ""))):
+                out.append(Meta("ctx per slot", c.group(1)))
+        elif msg.startswith("llama-server started in"):
+            out += [Meta("status", "ready"), Meta("last load", msg.rsplit("in ", 1)[-1])]
+        elif msg == "template selection" and attrs.get("model"):
+            model = re.sub(r"^registry\.ollama\.ai/(library/)?", "", attrs["model"])
+            if model in self.models:
+                self.models.remove(model)
+            self.models.append(model)
+            self.models = self.models[-4:]
+            out.append(Meta("model", model))
+        elif msg == "loaded runners":
+            n = int(attrs.get("count", "0") or 0)
+            self.models = self.models[-n:] if n else []
+            out.append(Meta("runners", str(n)))
+            if n > 1:
+                out.append(Meta("loaded", ", ".join(self.models)))
+            else:
+                out.append(Meta("loaded", self.models[-1] if self.models else "-"))
+        elif "evicting" in msg:
+            out.append(Count("model evictions"))
+        elif msg.startswith("aborting completion request"):
+            out.append(Count("client aborts"))
+        return out
+
+
+@register
+class VLLM(Engine):
+    """vLLM OpenAI server.
+
+    vLLM writes no per-request lines, so this engine combines two sources:
+
+    1. The log (works for history): the 10 s engine stats line, the
+       SpecDecoding and KV transfer lines, startup facts and the access log.
+       Token totals from the log are estimates (throughput x 10 s interval).
+    2. The Prometheus endpoint /metrics of the same container (live only):
+       exact request counts, tokens and latency histograms (queue, TTFT,
+       prefill, decode, end to end, inter-token), per-request token counts,
+       cached prompt tokens, finish reasons, preemptions, spec decode counters.
+
+    Reference lines (v0.32 / plan vllm-openai image):
+      (APIServer pid=1) INFO 12-05 18:58:12 [loggers.py:347] Engine 000: Avg prompt throughput: 1481.7 tokens/s,
+          Avg generation throughput: 1.6 tokens/s, Running: 0 reqs, Waiting: 0 reqs, Finished: 6 reqs,
+          GPU KV cache usage: 0.0%, Prefix cache hit rate: 45.2%, External prefix cache hit rate: 0.0%
+      (APIServer pid=1) INFO 12-05 18:58:12 [metrics.py:136] SpecDecoding metrics: Mean acceptance length: 2.60,
+          Accepted throughput: 0.75 tokens/s, Drafted throughput: 0.93 tokens/s, Accepted: 8 tokens, Drafted: 10 tokens,
+          Verified: 10 tokens, Per-position acceptance rate: 1.000, 0.600, Avg Draft acceptance rate: 80.0%
+      (APIServer pid=1) INFO 12-05 18:58:12 [metrics.py:108] KV Transfer metrics: LMCache MP lookup count=6,
+          LMCache MP lookup avg latency (ms)=7.184
+      (APIServer pid=1) INFO 12-05 18:55:45 [startup.py:96] non-default args: {'model_tag': ..., 'max_model_len': ...}
+      (APIServer pid=1) INFO 12-05 18:58:02 [entry.py:139] Starting vLLM server on http://0.0.0.0:8030
+      INFO:     172.24.1.4:46240 - "POST /v1/responses HTTP/1.1" 400 Bad Request
+    """
+
+    name = "vllm"
+    image_pattern = r"vllm"
+    default_services = ("vllm",)
+    session_label = "Since vLLM start"
+    LOG_INTERVAL = 10.0  # VLLM_LOG_STATS_INTERVAL default
+
+    re_level = re.compile(r"\b(INFO|WARNING|ERROR|CRITICAL)\b")
+    re_kv = re.compile(r"([A-Za-z][A-Za-z ]*?):\s*(-?[\d.]+)\s*(%|tokens/s|reqs|tokens)?")
+    re_access = re.compile(r'"(POST|GET|PUT|DELETE) (\S+) HTTP/[\d.]+" (\d{3})')
+    re_pos = re.compile(r"Per-position acceptance rate:\s*([\d.,\s]+?)(?:,\s*[A-Z]|$)")
+    re_lmc = re.compile(r"lookup count=(\d+).*?avg latency \(ms\)=([\d.]+)")
+    args_keys = {
+        "max_model_len": "max model len", "kv_cache_dtype": "kv cache", "max_num_seqs": "max seqs",
+        "tensor_parallel_size": "tp", "quantization": "quant",
+    }
+
+    def __init__(self):
+        self.stats = deque(maxlen=50000)  # (ts, dict) engine stats lines
+        self.spec = deque(maxlen=50000)   # (ts, dict) SpecDecoding lines
+        self.lmc = deque(maxlen=50000)    # (ts, lookups, avg_ms)
+        self.snaps = deque(maxlen=2000)   # (ts, parsed /metrics)
+        self.metrics_error = None
+
+    # ---- log -------------------------------------------------------------
+    def parse(self, msg, ts):
+        out = []
+        lv = self.re_level.search(msg[:80])
+        level = lv.group(1) if lv else ""
+        if level in ("WARNING", "ERROR", "CRITICAL"):
+            text = msg.split("]", 1)[-1].strip() if "]" in msg else msg
+            out.append(LogMsg("W" if level == "WARNING" else "E", text))
+            if level != "WARNING":
+                out.append(Count("errors"))
+
+        if "Avg prompt throughput" in msg:
+            body = msg.split("Engine", 1)[-1]
+            kv = {k.strip(): float(v) for k, v, _u in self.re_kv.findall(body)}
+            self.stats.append((ts, kv))
+            out += [Sample("prompt_tps", kv.get("Avg prompt throughput", 0.0)),
+                    Sample("gen_tps", kv.get("Avg generation throughput", 0.0))]
+            for key, name, unit in (("Running", "running", ""), ("Waiting", "waiting", ""),
+                                    ("GPU KV cache usage", "KV cache", "%"),
+                                    ("Prefix cache hit rate", "prefix cache hit", "%")):
+                if key in kv:
+                    out.append(Gauge(name, kv[key], unit))
+            return out
+        if "SpecDecoding metrics" in msg:
+            body = msg.split("SpecDecoding metrics:", 1)[-1]
+            kv = {k.strip(): float(v) for k, v, _u in self.re_kv.findall(body)}
+            p = self.re_pos.search(body)
+            kv["pos"] = [float(x) for x in p.group(1).replace(" ", "").split(",") if x] if p else []
+            self.spec.append((ts, kv))
+            return out
+        if "KV Transfer metrics" in msg and (m := self.re_lmc.search(msg)):
+            self.lmc.append((ts, int(m.group(1)), float(m.group(2))))
+            return out
+        if (a := self.re_access.search(msg)) and "INFO:" in msg[:40]:
+            method, path, code = a.groups()
+            if method != "GET":
+                out.append(Http(path.split("?", 1)[0], int(code)))
+            return out
+        if "non-default args:" in msg:
+            if (m := re.search(r"'served_model_name':\s*\[?'([^']+)'", msg)) or \
+               (m := re.search(r"'model(?:_tag)?':\s*'([^']+)'", msg)):
+                out.append(Meta("model", m.group(1)))
+            for key, label in self.args_keys.items():
+                if (m := re.search(rf"'{key}':\s*'?([\w.\-]+)'?", msg)):
+                    out.append(Meta(label, m.group(1)))
+            if (m := re.search(r"'speculative_config':\s*\{[^}]*'method':\s*'(\w+)'[^}]*?'num_speculative_tokens':\s*(\d+)", msg)):
+                out.append(Meta("spec", f"{m.group(1)} x{m.group(2)}"))
+            if "kv_transfer_config" in msg and (m := re.search(r"kv_connector['\"]?\s*[:=]\s*['\"]?(\w+)", msg)):
+                out.append(Meta("kv connector", m.group(1)))
+            out.append(Meta("status", "starting"))
+        elif (m := re.search(r"Using max model len (\d+)", msg)):
+            out.append(Meta("max model len", m.group(1)))
+        elif (m := re.search(r"Available KV cache memory: ([\d.]+ \w+)", msg)):
+            out.append(Meta("kv memory", m.group(1)))
+        elif (m := re.search(r"Loading weights took ([\d.]+) seconds", msg)):
+            out.append(Meta("weights load", f"{float(m.group(1)):.0f}s"))
+        elif (m := re.search(r"Maximum concurrency for [\d,]+ tokens per request: ([\d.]+)x", msg)):
+            out.append(Meta("max concurrency", f"{m.group(1)}x"))
+        elif "Starting vLLM" in msg or "Application startup complete" in msg:
+            out.append(Meta("status", "ready"))
+        elif "Shutting down" in msg:
+            out.append(Meta("status", "stopping"))
+        return out
+
+    def log_agg(self, start, end):
+        """Aggregate the log derived records inside [start, end]."""
+        st = [kv for ts, kv in self.stats if start <= ts <= end]
+        sp = [kv for ts, kv in self.spec if start <= ts <= end]
+        lm = [(n, ms) for ts, n, ms in self.lmc if start <= ts <= end]
+        # vLLM writes no stats lines while idle: no lines = nothing happened
+        a = {} if st or not self.stats else {"requests": 0, "prompt_computed": 0, "gen_tokens": 0}
+        if st:
+            pt = [kv.get("Avg prompt throughput", 0) for kv in st]
+            gt = [kv.get("Avg generation throughput", 0) for kv in st]
+            if any("Finished" in kv for kv in st):
+                a["requests"] = int(sum(kv.get("Finished", 0) for kv in st))
+            # vLLM's prompt throughput counts computed (uncached) prompt tokens
+            a["prompt_computed"] = int(sum(pt) * self.LOG_INTERVAL)
+            a["gen_tokens"] = int(sum(gt) * self.LOG_INTERVAL)
+            a["approx"] = {"prompt_computed", "gen_tokens"}
+            act_g, act_p = [v for v in gt if v > 0], [v for v in pt if v > 0]
+            a["gen_rate"] = Dist(avg=statistics.fmean(act_g), tail=max(act_g), tail_name="peak") if act_g else None
+            a["prompt_rate"] = Dist(avg=statistics.fmean(act_p), tail=max(act_p), tail_name="peak") if act_p else None
+            a["running_peak"] = int(max(kv.get("Running", 0) for kv in st))
+            a["waiting_peak"] = int(max(kv.get("Waiting", 0) for kv in st))
+            a["kv_peak"] = max(kv.get("GPU KV cache usage", 0) for kv in st) / 100
+            last = st[-1]
+            if "Prefix cache hit rate" in last:
+                a["prefix_hit"] = last["Prefix cache hit rate"] / 100
+            if "External prefix cache hit rate" in last:
+                a["ext_prefix_hit"] = last["External prefix cache hit rate"] / 100
+        if sp:
+            acc = sum(kv.get("Accepted", 0) for kv in sp)
+            dr = sum(kv.get("Drafted", 0) for kv in sp)
+            if dr:
+                a["draft"] = (acc / dr, int(acc), int(dr))
+            # number of drafts per line = accepted / (mean_len - 1)
+            drafts = [kv.get("Accepted", 0) / (kv["Mean acceptance length"] - 1)
+                      for kv in sp if kv.get("Mean acceptance length", 1) > 1]
+            if drafts:
+                a["draft_mean_len"] = 1 + acc / sum(drafts)
+            npos = max((len(kv["pos"]) for kv in sp), default=0)
+            if npos:
+                w = [(kv["pos"], kv.get("Accepted", 0) / (kv["Mean acceptance length"] - 1))
+                     for kv in sp if kv.get("Mean acceptance length", 1) > 1 and kv["pos"]]
+                tot = sum(d for _p, d in w)
+                if tot:
+                    a["draft_pos"] = [sum(p[i] * d for p, d in w if i < len(p)) / tot for i in range(npos)]
+        if lm:
+            n = sum(x for x, _ in lm)
+            a["lmcache"] = (n, sum(x * ms for x, ms in lm) / n if n else None)
+        return a
+
+    # ---- /metrics ----------------------------------------------------------
+    def metrics_url(self, info):
+        cmd = info.get("cmd") or []
+        port = "8000"
+        for i, tok in enumerate(cmd):
+            if tok == "--port" and i + 1 < len(cmd):
+                port = cmd[i + 1]
+            elif tok.startswith("--port="):
+                port = tok.split("=", 1)[1]
+        host = "127.0.0.1" if info.get("network_mode") == "host" or not info.get("ips") else info["ips"][0]
+        return f"http://{host}:{port}/metrics"
+
+    def ingest_metrics(self, text, ts):
+        snap = parse_prom(text, "vllm:")
+        if not snap["c"] and not snap["h"]:
+            return []
+        self.snaps.append((ts, snap))
+        c = snap["c"]
+        out = [Meta("status", "ready")]
+        if snap["model"]:
+            out.append(Meta("model", snap["model"]))
+        cc = snap["info"].get("cache_config_info", {})
+        if cc.get("cache_dtype") not in (None, "None", "auto"):
+            out.append(Meta("kv cache", cc["cache_dtype"]))
+        if (n := cc.get("kv_cache_size_tokens", "")).isdigit():
+            out.append(Meta("kv tokens", f"{int(n):,}"))
+        if (mc := re.fullmatch(r"[\d.]+", cc.get("kv_cache_max_concurrency", ""))):
+            out.append(Meta("max concurrency", f"{float(mc.group(0)):.2f}x"))
+        for key, name, unit, mul in (("num_requests_running", "running", "", 1),
+                                     ("num_requests_waiting", "waiting", "", 1),
+                                     ("kv_cache_usage_perc", "KV cache", "%", 100)):
+            if key in c:
+                out.append(Gauge(name, c[key] * mul, unit))
+        return out
+
+    def metrics_agg(self, new, base, span):
+        """Aggregate the difference of two /metrics snapshots (base may be None = since start)."""
+        nc, nh = new["c"], new["h"]
+        bc, bh = (base["c"], base["h"]) if base else ({}, {})
+
+        def d(key):
+            if key not in nc:
+                return None
+            return max(0.0, nc[key] - bc.get(key, 0.0))
+
+        def hist(name):
+            if name not in nh:
+                return None
+            return hist_delta(nh[name], bh.get(name))
+
+        a = {}
+        reasons = {k.split("|", 1)[1]: d(k) for k in nc if k.startswith("request_success_total|")}
+        if (n := d("request_success_total")) is not None:
+            a["requests"] = int(n)
+            a["finished"] = {k: int(v) for k, v in sorted(reasons.items(), key=lambda kv: -kv[1]) if v}
+        pt, gt, cached = d("prompt_tokens_total"), d("generation_tokens_total"), d("prompt_tokens_cached_total")
+        if pt is not None:
+            a["prompt_tokens"] = int(pt)
+            if cached is not None and pt:
+                a["cached_share"] = cached / pt
+        if gt is not None:
+            a["gen_tokens"] = int(gt)
+        comp = hist("request_prefill_kv_computed_tokens")
+        if comp:
+            a["prompt_computed"] = int(comp[1])
+        a["approx"] = set()
+        if span and span > 0:
+            if gt is not None:
+                a["gen_rate"] = Dist(avg=gt / span)
+            if comp:
+                a["prompt_rate"] = Dist(avg=comp[1] / span)
+        for key, name in (("queue", "request_queue_time_seconds"), ("ttft", "time_to_first_token_seconds"),
+                          ("prefill", "request_prefill_time_seconds"), ("decode", "request_decode_time_seconds"),
+                          ("e2e", "e2e_request_latency_seconds"), ("itl", "inter_token_latency_seconds"),
+                          ("tpot", "request_time_per_output_token_seconds"),
+                          ("prompt_len", "request_prompt_tokens"), ("gen_len", "request_generation_tokens")):
+            h = hist(name)
+            if h and h[2] > 0:
+                a[key] = dist_from_hist(*h)
+        # decode speed per request: token weighted only. Percentiles would come
+        # from the TPOT histogram, whose lowest bucket (10 ms = 100 t/s) holds
+        # most requests, so they are shown as time per output token instead.
+        dec = hist("request_decode_time_seconds")
+        if dec and dec[1] and gt:
+            a["gen_tps_req"] = Dist(avg=gt / dec[1])
+        pre = hist("request_prefill_time_seconds")
+        if pre and comp and pre[1]:
+            a["prompt_tps_req"] = Dist(avg=comp[1] / pre[1])
+        qh, hh = d("prefix_cache_queries_total"), d("prefix_cache_hits_total")
+        if qh:
+            a["prefix_hit"] = (hh or 0) / qh
+        qh, hh = d("external_prefix_cache_queries_total"), d("external_prefix_cache_hits_total")
+        if qh:
+            a["ext_prefix_hit"] = (hh or 0) / qh
+        acc, drt, nd = (d("spec_decode_num_accepted_tokens_total"), d("spec_decode_num_draft_tokens_total"),
+                        d("spec_decode_num_drafts_total"))
+        if drt:
+            a["draft"] = (acc / drt, int(acc), int(drt))
+            if nd:
+                a["draft_mean_len"] = 1 + acc / nd
+                pos = sorted(((int(k.split("|", 1)[1]), d(k)) for k in nc
+                              if k.startswith("spec_decode_num_accepted_tokens_per_pos_total|")))
+                if pos:
+                    a["draft_pos"] = [v / nd for _i, v in pos]
+        if (p := d("num_preemptions_total")) is not None:
+            a["preemptions"] = int(p)
+        lk = hist("lmcache_mp_lookup_duration_seconds")
+        if lk and lk[2]:
+            a["lmcache"] = (int(lk[2]), lk[1] / lk[2] * 1000)
+        return a
+
+    # ---- aggregate for the views -------------------------------------------
+    def aggregate(self, st, now, window):
+        snaps = self.snaps
+        if snaps and time.time() - snaps[-1][0] < 60:
+            new_ts, new = snaps[-1]
+            base_ts, base = snaps[0]
+            for ts, s in snaps:  # newest snapshot at least `window` old, else oldest
+                if ts <= new_ts - window:
+                    base_ts, base = ts, s
+            # window: counts and tokens from the log (covers the whole window,
+            # history included); latency histograms from /metrics once at
+            # least a minute of snapshots exists (span may be shorter)
+            wcol = {**self.log_agg(now - window, now), "span": window}
+            if new_ts - base_ts >= 60:
+                span = new_ts - base_ts
+                m = self.metrics_agg(new, base, span)
+                keep = ("queue", "ttft", "prefill", "decode", "e2e", "itl", "tpot", "prompt_len", "gen_len",
+                        "gen_tps_req", "prompt_tps_req", "finished", "cached_share", "preemptions")
+                wcol.update({k: v for k, v in m.items() if k in keep})
+                if span < window * 0.9:
+                    wcol["metrics_span"] = span
+            start = new.get("start")
+            scol = {**self.log_agg(start or 0, now), **self.metrics_agg(new, None, new_ts - start if start else None)}
+            scol["span"] = new_ts - start if start else None
+            stitle = self.session_label + (f" ({fdur(scol['span'])})" if scol["span"] else "")
+            return [(f"Last {fdur(window)}", wcol, "log + metrics"), (stitle, scol, "metrics")]
+        return [(f"Last {fdur(window)}", self.log_agg(now - window, now), "log"),
+                ("Log span", self.log_agg(0, now), "log")]
+
+
+# --------------------------------------------------------------------------
+# Distributions: exact (from request lists) or estimated (from histograms).
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class Dist:
+    avg: float | None = None
+    p50: float | None = None
+    p95: float | None = None
+    tail: float | None = None
+    tail_name: str = "max"
+    n: int | None = None
+
+
+def dist_from_values(vals, avg=None):
+    if not vals:
+        return None
+    v = sorted(vals)
+
+    def q(f):
+        return v[min(len(v) - 1, int(round(f * (len(v) - 1))))]
+    return Dist(avg=statistics.fmean(v) if avg is None else avg, p50=q(0.5), p95=q(0.95),
+                tail=v[-1], tail_name="max", n=len(v))
+
+
+def parse_prom(text, prefix):
+    """Parse Prometheus text: counters/gauges summed over labels, histograms
+    merged over labels. Labels named in SPLIT also keep a per-value entry
+    ('name|value'). Returns {'c': {...}, 'h': {name: [buckets{le: cum}, sum, count]}, 'start': ts}."""
+    SPLIT = ("finished_reason", "position")
+    INFO = ("cache_config_info",)
+    c, h, start, info, model = {}, {}, None, {}, None
+    for ln in text.splitlines():
+        if not ln.startswith(prefix):
+            continue
+        try:
+            head, val = ln.rsplit(" ", 1)
+            v = float(val)
+        except ValueError:
+            continue
+        name, _, labels = head[len(prefix):].partition("{")
+        lab = dict(re.findall(r'(\w+)="((?:[^"\\]|\\.)*)"', labels))
+        model = model or lab.get("model_name")
+        if name in INFO:
+            info[name] = lab
+            continue
+        if name.endswith("_created"):
+            if name == "request_success_created":
+                start = v if start is None else min(start, v)
+            continue
+        if name.endswith("_bucket"):
+            hh = h.setdefault(name[:-7], [{}, 0.0, 0.0])
+            le = float("inf") if lab.get("le") == "+Inf" else float(lab.get("le", "inf"))
+            hh[0][le] = hh[0].get(le, 0.0) + v
+        elif name.endswith(("_sum", "_count")):
+            base = name.rsplit("_", 1)[0]
+            hh = h.setdefault(base, [{}, 0.0, 0.0])
+            hh[1 if name.endswith("_sum") else 2] += v
+        else:
+            c[name] = c.get(name, 0.0) + v
+            for k in SPLIT:
+                if k in lab:
+                    key = f"{name}|{lab[k]}"
+                    c[key] = c.get(key, 0.0) + v
+    return {"c": c, "h": h, "start": start, "info": info, "model": model}
+
+
+def hist_delta(new, old):
+    b = {le: max(0.0, cum - (old[0].get(le, 0.0) if old else 0.0)) for le, cum in new[0].items()}
+    return b, max(0.0, new[1] - (old[1] if old else 0)), max(0.0, new[2] - (old[2] if old else 0))
+
+
+class UpTo(float):
+    """A quantile that falls into the lowest histogram bucket: only '<= le' is known."""
+
+
+def hist_quantile(buckets, count, q):
+    """Linear interpolation inside the bucket that holds the q-quantile."""
+    if not count:
+        return None
+    target, prev_le, prev_cum = q * count, 0.0, 0.0
+    for i, le in enumerate(sorted(buckets)):
+        cum = buckets[le]
+        if cum >= target:
+            if le == float("inf"):
+                return prev_le
+            if i == 0:
+                return UpTo(le)
+            span = cum - prev_cum
+            return prev_le + (le - prev_le) * ((target - prev_cum) / span if span else 1.0)
+        prev_le, prev_cum = le, cum
+    return prev_le
+
+
+def dist_from_hist(buckets, total, count):
+    return Dist(avg=total / count if count else None, p50=hist_quantile(buckets, count, 0.5),
+                p95=hist_quantile(buckets, count, 0.95), tail=hist_quantile(buckets, count, 0.99),
+                tail_name="p99", n=int(count))
+
+
+# --------------------------------------------------------------------------
+# State: everything the views need, fed only by events.
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class Live:
+    rid: str
+    started: float
+    gen_tokens: int = 0
+    tps: float | None = None
+    tps_recent: float | None = None
+
+
+@dataclass
+class State:
+    engine: str
+    service: str
+    window: float
+    meta: dict = field(default_factory=dict)
+    live: dict = field(default_factory=dict)
+    done: deque = field(default_factory=lambda: deque(maxlen=5000))
+    series: dict = field(default_factory=dict)  # name -> deque[(ts, v)]
+    gauges: dict = field(default_factory=dict)
+    counts: dict = field(default_factory=dict)
+    http: dict = field(default_factory=dict)    # endpoint -> {status: n}
+    logs: deque = field(default_factory=lambda: deque(maxlen=200))
+    lines: int = 0
+    last_ts: float = 0.0
+    first_ts: float = 0.0
+    stream_status: str = "starting"
+    metrics_status: str = ""
+
+    def apply(self, ev, ts):
+        if isinstance(ev, Meta):
+            self.meta[ev.key] = ev.value
+        elif isinstance(ev, ReqStart):
+            self.live[ev.rid] = Live(ev.rid, ts)
+        elif isinstance(ev, ReqProgress):
+            lv = self.live.setdefault(ev.rid, Live(ev.rid, ts))
+            lv.gen_tokens, lv.tps, lv.tps_recent = ev.gen_tokens, ev.tps, ev.tps_recent
+        elif isinstance(ev, ReqEnd):
+            self.live.pop(ev.rid, None)
+        elif isinstance(ev, ReqDone):
+            self.live.pop(ev.rid, None)
+            ev.ts = ev.ts or ts
+            self.done.append(ev)
+        elif isinstance(ev, Sample):
+            self.series.setdefault(ev.name, deque(maxlen=20000)).append((ts, ev.value))
+        elif isinstance(ev, Gauge):
+            self.gauges[ev.name] = (ev.value, ev.unit, ts)
+        elif isinstance(ev, Count):
+            self.counts[ev.name] = self.counts.get(ev.name, 0) + ev.inc
+        elif isinstance(ev, Http):
+            ep = self.http.setdefault(ev.endpoint, {})
+            ep[ev.status] = ep.get(ev.status, 0) + 1
+        elif isinstance(ev, LogMsg):
+            self.logs.append((ts, ev.level, ev.text))
+
+    def clear(self):
+        self.done.clear()
+        self.series.clear()
+        self.counts.clear()
+        self.http.clear()
+        self.logs.clear()
+
+    def now(self, live_mode):
+        return time.time() if live_mode else (self.last_ts or time.time())
+
+    def recent(self, now):
+        cut = now - self.window
+        return [r for r in self.done if r.ts >= cut]
+
+
+def summarize(reqs, meta=None):
+    """Aggregate a list of ReqDone into the common aggregate schema (see STAT_ROWS)."""
+    if not reqs:
+        return {"requests": 0}
+
+    def tot(attr):
+        return sum(getattr(r, attr) or 0 for r in reqs)
+
+    a = {"requests": len(reqs), "prompt_tokens": tot("prompt_tokens"), "gen_tokens": tot("gen_tokens")}
+    gen_ms, prompt_ms = tot("gen_ms"), tot("prompt_ms")
+    a["gen_tps_req"] = dist_from_values([r.gen_tps for r in reqs if r.gen_tps and (r.gen_tokens or 0) >= 16],
+                                        avg=a["gen_tokens"] / (gen_ms / 1000) if gen_ms else None)
+    a["prompt_tps_req"] = dist_from_values(
+        [r.prompt_tps for r in reqs if r.prompt_tps and (r.prompt_tokens or 0) >= 64],
+        avg=a["prompt_tokens"] / (prompt_ms / 1000) if prompt_ms else None)
+    a["prefill"] = dist_from_values([r.prompt_ms / 1000 for r in reqs if r.prompt_ms is not None])
+    a["decode"] = dist_from_values([r.gen_ms / 1000 for r in reqs if r.gen_ms is not None])
+    a["e2e"] = dist_from_values([r.total_ms / 1000 for r in reqs if r.total_ms is not None])
+    a["prompt_len"] = dist_from_values([r.prompt_tokens for r in reqs if r.prompt_tokens is not None])
+    a["gen_len"] = dist_from_values([r.gen_tokens for r in reqs if r.gen_tokens is not None])
+    acc, gen = tot("draft_accepted"), tot("draft_generated")
+    if gen:
+        a["draft"] = (acc / gen, acc, gen)
+    cr = [r.cache_reuse for r in reqs if r.cache_reuse is not None]
+    if cr:
+        a["cache_keep"] = statistics.fmean(cr)
+    ctx = [r.ctx_tokens for r in reqs if r.ctx_tokens]
+    if ctx:
+        a["ctx_max"] = max(ctx)
+    a["truncated"] = sum(1 for r in reqs if r.truncated) or None
+    return a
+
+
+# --------------------------------------------------------------------------
+# Formatting helpers
+# --------------------------------------------------------------------------
+
+USE_COLOR = True
+SPARK = "▁▂▃▄▅▆▇█"
+
+
+def c(text, code):
+    return f"\x1b[{code}m{text}\x1b[0m" if USE_COLOR else str(text)
+
+
+def bold(t): return c(t, "1")
+def dim(t): return c(t, "2")
+def green(t): return c(t, "32")
+def yellow(t): return c(t, "33")
+def red(t): return c(t, "31")
+def cyan(t): return c(t, "36")
+
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def vlen(s):
+    return len(ANSI_RE.sub("", s))
+
+
+def fit(s, width):
+    """Truncate a string with ANSI codes to a visible width."""
+    if vlen(s) <= width:
+        return s
+    out, n, i = [], 0, 0
+    while i < len(s) and n < width - 1:
+        m = ANSI_RE.match(s, i)
+        if m:
+            out.append(m.group(0))
+            i = m.end()
+            continue
+        out.append(s[i])
+        n += 1
+        i += 1
+    return "".join(out) + "…" + ("\x1b[0m" if USE_COLOR else "")
+
+
+def fnum(v, nd=1, unit=""):
+    if v is None:
+        return dim("-")
+    if isinstance(v, float) and nd == 0:
+        v = round(v)
+    if isinstance(v, int) or nd == 0:
+        s = f"{int(v):,}"
+    else:
+        s = f"{v:,.{nd}f}"
+    return s + unit
+
+
+def fms(ms):
+    if ms is None:
+        return dim("-")
+    if ms < 1000:
+        return f"{ms:.0f}ms"
+    if ms < 60000:
+        return f"{ms / 1000:.2f}s"
+    return f"{ms / 60000:.1f}m"
+
+
+def fdur(sec):
+    sec = int(sec)
+    if sec < 60:
+        return f"{sec}s"
+    if sec < 3600:
+        return f"{sec // 60}m{sec % 60:02d}s"
+    if sec < 86400:
+        return f"{sec // 3600}h{sec % 3600 // 60:02d}m"
+    return f"{sec // 86400}d{sec % 86400 // 3600:02d}h"
+
+
+def fts(ts):
+    return datetime.fromtimestamp(ts).strftime("%H:%M:%S") if ts else "--:--:--"
+
+
+def fpct3(p, fmt):
+    if not p:
+        return dim("-")
+    return f"{fmt(p[0])} / {fmt(p[1])} / {fmt(p[2])}"
+
+
+def spark(values, width):
+    if not values:
+        return ""
+    values = values[-width:]
+    lo, hi = min(values), max(values)
+    span = hi - lo or 1
+    return "".join(SPARK[min(7, int((v - lo) / span * 7.999))] for v in values)
+
+
+def bucket_series(series, now, width, span):
+    """Average a (ts, v) series into `width` buckets over the last `span` s."""
+    if not series:
+        return []
+    start = now - span
+    step = span / width
+    sums = [0.0] * width
+    cnts = [0] * width
+    for ts, v in series:
+        if ts < start or ts > now:
+            continue
+        i = min(width - 1, int((ts - start) / step))
+        sums[i] += v
+        cnts[i] += 1
+    vals = [s / n if n else 0.0 for s, n in zip(sums, cnts)]
+    return vals if any(cnts) else []
+
+
+def parse_duration(s):
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([smhd]?)", s.strip())
+    if not m:
+        raise argparse.ArgumentTypeError(f"bad duration: {s!r} (use e.g. 90s, 15m, 2h, 1d)")
+    return float(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+
+
+# --------------------------------------------------------------------------
+# Views
+# --------------------------------------------------------------------------
+
+
+def fsec(s):
+    if s is None:
+        return dim("-")
+    return ("≤" if isinstance(s, UpTo) else "") + fms(s * 1000)
+
+
+def fint(v):
+    if v is None:
+        return dim("-")
+    return ("≤" if isinstance(v, UpTo) else "") + f"{v:,.0f}"
+
+
+def fspeed(v):
+    if v is None:
+        return dim("-")
+    return f"{v:,.1f}" if v < 100 else f"{v:,.0f}"
+
+
+def fdist(d, f):
+    """'avg (p50 / p95 / tail)' with whatever parts are known."""
+    if d is None:
+        return dim("-")
+    parts = [f(x) for x in (d.p50, d.p95, d.tail) if x is not None]
+    head = f(d.avg) if d.avg is not None else ""
+    if d.tail_name == "peak" and d.p50 is None:  # rate: avg (peak x)
+        return f"{head} {dim('(peak')} {f(d.tail)}{dim(')')}" if d.tail is not None else head
+    if parts:
+        return f"{head} {dim('(')}{dim(' / ').join(parts)}{dim(')')}".strip()
+    return head or dim("-")
+
+
+def fpct(v, nd=1):
+    return dim("-") if v is None else f"{v * 100:.{nd}f}%"
+
+
+def _finished(a):
+    f = a.get("finished")
+    if not f:
+        return None
+    return " · ".join(f"{k} {v:,}" for k, v in f.items())
+
+
+def _tokens(key):
+    def f(a):
+        v = a.get(key)
+        if v is None:
+            return None
+        return ("≈" if key in a.get("approx", ()) else "") + f"{v:,}"
+    return f
+
+
+def _draft(a):
+    d = a.get("draft")
+    return f"{d[0] * 100:.1f}% {dim(f'({d[1]:,} / {d[2]:,})')}" if d else None
+
+
+def _ctx(a, meta):
+    v = a.get("ctx_max")
+    if not v:
+        return None
+    lim = meta.get("ctx per slot") or meta.get("max model len")
+    return f"{v:,} {dim(f'({v / int(lim) * 100:.0f}% of {int(lim):,})')}" if lim and lim.isdigit() else f"{v:,}"
+
+
+def _peak_load(a):
+    if a.get("running_peak") is None:
+        return None
+    return f"{a['running_peak']} / {a.get('waiting_peak', 0)}"
+
+
+def _lmcache(a):
+    v = a.get("lmcache")
+    if not v:
+        return None
+    return f"{v[0]:,}" + (f" {dim('avg')} {fms(v[1])}" if v[1] is not None else "")
+
+
+def _dist(key, f):
+    return lambda a: fdist(a[key], f) if a.get(key) else None
+
+
+# (label, getter(agg, meta) -> str | None, section). Rows without any value are hidden.
+STAT_ROWS = [
+    ("Requests", lambda a, m: fint(a.get("requests")) if a.get("requests") is not None else None, "req"),
+    ("  finish reasons", lambda a, m: _finished(a), "req"),
+    ("Prompt tokens", lambda a, m: _tokens("prompt_tokens")(a), "tok"),
+    ("  cached", lambda a, m: fpct(a.get("cached_share")) if a.get("cached_share") is not None else None, "tok"),
+    ("  computed (uncached)", lambda a, m: _tokens("prompt_computed")(a), "tok"),
+    ("Generated tokens", lambda a, m: _tokens("gen_tokens")(a), "tok"),
+    ("Prefill t/s (all reqs)", lambda a, m: _dist("prompt_rate", fspeed)(a), "rate"),
+    ("Gen t/s (all reqs)", lambda a, m: _dist("gen_rate", fspeed)(a), "rate"),
+    ("Decode t/s per req", lambda a, m: _dist("gen_tps_req", fspeed)(a), "speed"),
+    ("Prefill t/s per req", lambda a, m: _dist("prompt_tps_req", fspeed)(a), "speed"),
+    ("Queue time", lambda a, m: _dist("queue", fsec)(a), "lat"),
+    ("Time to first token", lambda a, m: _dist("ttft", fsec)(a), "lat"),
+    ("Prefill time", lambda a, m: _dist("prefill", fsec)(a), "lat"),
+    ("Decode time", lambda a, m: _dist("decode", fsec)(a), "lat"),
+    ("Request time", lambda a, m: _dist("e2e", fsec)(a), "lat"),
+    ("Inter-token latency", lambda a, m: _dist("itl", fsec)(a), "lat"),
+    ("Time per output token", lambda a, m: _dist("tpot", fsec)(a), "lat"),
+    ("Prompt length (tok)", lambda a, m: _dist("prompt_len", fint)(a), "len"),
+    ("Output length (tok)", lambda a, m: _dist("gen_len", fint)(a), "len"),
+    ("Draft acceptance", lambda a, m: _draft(a), "spec"),
+    ("  mean accepted len", lambda a, m: f"{a['draft_mean_len']:.2f}" if a.get("draft_mean_len") else None, "spec"),
+    ("  per position", lambda a, m: "  ".join(f"{i + 1}:{v * 100:.0f}%" for i, v in enumerate(a["draft_pos"]))
+     if a.get("draft_pos") else None, "spec"),
+    ("Prefix cache hit", lambda a, m: fpct(a["prefix_hit"]) if a.get("prefix_hit") is not None else None, "cache"),
+    ("External cache hit", lambda a, m: fpct(a["ext_prefix_hit"]) if a.get("ext_prefix_hit") is not None else None, "cache"),
+    ("Prompt cache keep", lambda a, m: fpct(a["cache_keep"], 0) if a.get("cache_keep") is not None else None, "cache"),
+    ("LMCache lookups", lambda a, m: _lmcache(a), "cache"),
+    ("Max context", lambda a, m: _ctx(a, m), "load"),
+    ("Peak running / waiting", lambda a, m: _peak_load(a), "load"),
+    ("Peak KV cache", lambda a, m: fpct(a["kv_peak"]) if a.get("kv_peak") is not None else None, "load"),
+    ("Preemptions", lambda a, m: fint(a["preemptions"]) if a.get("preemptions") is not None else None, "load"),
+    ("Truncated", lambda a, m: red(fint(a["truncated"])) if a.get("truncated") else None, "load"),
+]
+
+
+def render_stats(cols, meta, width):
+    """cols: [(title, agg, source)]. Renders one table, a column per scope."""
+    label_w = 26
+    col_w = max(22, min(38, (width - label_w - 2) // max(1, len(cols))))
+    if label_w + col_w * len(cols) > width and len(cols) > 1:
+        cols = cols[:1]  # narrow terminal: window only
+    rows, last_sec = [], None
+    for label, get, sec in STAT_ROWS:
+        vals = [get(a, meta) if a else None for _t, a, _s in cols]
+        if all(v is None for v in vals):
+            continue
+        if last_sec is not None and sec != last_sec:
+            rows.append("")
+        last_sec = sec
+        cells = "".join(pad(v if v is not None else dim("-"), col_w) for v in vals)
+        rows.append(f"  {label:<{label_w - 2}}{cells}")
+    if not rows:
+        return []
+    head = f"  {'':<{label_w - 2}}" + "".join(pad(bold(t), col_w) for t, _a, _s in cols)
+    tails = sorted({d.tail_name for _t, a, _s in cols if a for d in a.values()
+                    if isinstance(d, Dist) and d.p50 is not None})
+    legend = []
+    if tails:
+        legend.append(f"times and lengths: avg (p50 / p95 / {' or '.join(tails)})")
+    if any(a and a.get("gen_tps_req") for _t, a, _s in cols):
+        legend.append("per req t/s: token weighted avg")
+    if any(a and a.get("approx") for _t, a, _s in cols):
+        legend.append("≈ estimated from 10 s log stats")
+    if any(isinstance(x, UpTo) for _t, a, _s in cols if a for d in a.values() if isinstance(d, Dist)
+           for x in (d.p50, d.p95, d.tail)):
+        legend.append("≤ below the lowest histogram bucket")
+    ms = [a["metrics_span"] for _t, a, _s in cols if a and a.get("metrics_span")]
+    if ms:
+        legend.append(f"latencies in the first column cover the last {fdur(ms[0])} (metrics polled since start)")
+    if any("metrics" in s for _t, _a, s in cols) and any(a and "running_peak" in a for _t, a, _s in cols):
+        legend.append("peaks: replayed log only")
+    srcs = []
+    for _t, _a, s in cols:
+        for x in s.split(" + "):
+            if x not in srcs:
+                srcs.append(x)
+    legend.append("source: " + " + ".join(srcs))
+    return [head] + rows + [dim("  " + ln) for ln in wrap_legend(legend, width - 4)]
+
+
+def wrap_legend(parts, width):
+    lines, cur = [], ""
+    for p in parts:
+        if cur and len(cur) + 2 + len(p) > width:
+            lines.append(cur)
+            cur = p
+        else:
+            cur = f"{cur}; {p}" if cur else p
+    return lines + ([cur] if cur else [])
+
+
+def pad(s, w):
+    s = fit(s, w - 1)
+    return s + " " * (w - vlen(s))
+
+
+def render_http(st, width):
+    if not st.http:
+        return []
+    classes = ["2xx", "4xx", "5xx"]
+    rows = []
+    ep_w = min(36, max(10, max(len(ep) for ep in st.http) + 2))
+    rows.append(bold(f"{'HTTP':<{ep_w + 2}}") + dim("".join(f"{c:>10}" for c in classes) + f"{'total':>10}"))
+    for ep, codes in sorted(st.http.items(), key=lambda kv: -sum(kv[1].values())):
+        by = {c: 0 for c in classes}
+        for code, n in codes.items():
+            k = f"{code // 100}xx"
+            by[k if k in by else "5xx"] += n
+        cells = []
+        for c in classes:
+            v = by[c]
+            txt = f"{v:,}" if v else "-"
+            col = (red if c == "5xx" else yellow if c == "4xx" else str) if v else dim
+            cells.append(col(f"{txt:>10}"))
+        rows.append(f"  {ep:<{ep_w}}" + "".join(cells) + f"{sum(codes.values()):>10,}")
+    return rows
+
+
+def render_counts(st):
+    if not st.counts:
+        return []
+    return [bold("Events") + "  " + dim(" · ").join(f"{k} {v:,}" for k, v in sorted(st.counts.items()))]
+
+
+def render_meta(st):
+    skip = ("model", "status")
+    items = [f"{dim(k)} {v}" for k, v in st.meta.items() if k not in skip]
+    return ["  ".join(items)] if items else []
+
+
+def render_now(st, now):
+    """One line on what the engine is doing right now."""
+    g = st.gauges
+    if st.live:
+        return []
+    if "running" in g:
+        run, wait = g["running"][0], g.get("waiting", (0,))[0]
+        state = green(bold("Busy")) if run else bold("Idle")
+        bits = [f"{dim('running')} {run:.0f}", f"{dim('waiting')} {wait:.0f}"]
+        if "KV cache" in g:
+            bits.append(f"{dim('KV cache')} {g['KV cache'][0]:.1f}%")
+        if "prefix cache hit" in g:
+            bits.append(f"{dim('prefix hit')} {g['prefix cache hit'][0]:.1f}%")
+        gen = st.series.get("gen_tps")
+        if gen and now - gen[-1][0] < 30:
+            bits.append(f"{dim('gen')} {gen[-1][1]:,.0f} t/s")
+        age = now - max(v[2] for v in g.values())
+        bits.append(dim(f"({fdur(age)} ago)"))
+        return [f"{state}  " + "  ".join(bits)]
+    if st.done:
+        return [f"{bold('Idle')} {dim('since')} {fts(st.done[-1].ts)} ({fdur(max(0, now - st.done[-1].ts))} ago)"]
+    return []
+
+
+def engine_cols(st, engine, now, window):
+    if engine is not None and hasattr(engine, "aggregate"):
+        return engine.aggregate(st, now, window)
+    recent = [r for r in st.done if r.ts >= now - window]
+    return [(f"Last {fdur(window)}", summarize(recent, st.meta), "log"),
+            ("Session", summarize(list(st.done), st.meta), "log")]
+
+
+def render_dashboard(st: State, engine, gpu, live_mode, width, height, paused):
+    now = st.now(live_mode)
+    L = []
+    model = st.meta.get("model", "?")
+    status = st.meta.get("status", "")
+    stream = st.stream_status
+    scol = green if stream == "following" else yellow if stream in ("replaying", "starting") else red
+    head = (f"{bold('llm-metrics')}  {cyan(st.engine)}:{bold(st.service)}  {dim('model')} {model}"
+            f"  {dim('status')} {status or '-'}  {dim('log')} {scol(stream)}")
+    if st.metrics_status:
+        mcol = green if st.metrics_status == "ok" else red
+        head += f"  {dim('metrics')} {mcol(st.metrics_status)}"
+    L.append(head + (f"  {yellow('[paused]')}" if paused else ""))
+    L += render_meta(st)
+    if gpu:
+        L += [gpu_line(g, len(gpu) > 1) for g in gpu]
+    L.append("")
+
+    if st.live:
+        L.append(bold("Running"))
+        for lv in list(st.live.values())[:4]:
+            el = max(0.0, now - lv.started)
+            L.append(f"  req {lv.rid:<7} {dim('elapsed')} {fdur(el):>6}  {dim('generated')} {fnum(lv.gen_tokens):>7} tok"
+                     f"  {dim('avg')} {fnum(lv.tps, 1, ' t/s'):>11}  {dim('now')} {green(fnum(lv.tps_recent, 1, ' t/s'))}")
+        L.append("")
+    elif (nowl := render_now(st, now)):
+        L += nowl + [""]
+
+    # sparklines
+    spark_w = max(10, min(120, width - 34))
+    drawn = 0
+    for name, label in (("gen_tps", "gen t/s"), ("prompt_tps", "prompt t/s")):
+        ser = st.series.get(name)
+        if not ser:
+            continue
+        vals = bucket_series(ser, now, spark_w, st.window)
+        nz = [v for v in vals if v > 0]
+        if not nz:
+            continue
+        L.append(f"  {label:<12} {cyan(spark(vals, spark_w))} {dim('max')} {max(nz):,.0f}")
+        drawn += 1
+    if drawn:
+        L.append(dim(f"  {'':12} last {fdur(st.window)}, {fdur(st.window / spark_w)} per column"))
+        L.append("")
+
+    stats = render_stats(engine_cols(st, engine, now, st.window), st.meta, width)
+    if stats:
+        L += stats + [""]
+    http = render_http(st, width)
+    if http:
+        L += http + [""]
+    cnt = render_counts(st)
+    if cnt:
+        L += cnt + [""]
+
+    # recent requests table, fills the remaining height minus warnings
+    nlogs = min(4, len(st.logs))
+    room = height - len(L) - (nlogs + 2 if nlogs else 0) - 3
+    if st.done and room > 0:
+        L.append(bold("Recent requests"))
+        L.append(dim(f"  {'time':8} {'req':>7} {'prompt':>7} {'prefill':>8} {'pp t/s':>8} "
+                     f"{'gen':>6} {'decode':>8} {'tg t/s':>7} {'draft':>6} {'ctx':>7}"))
+        for r in list(st.done)[-room:][::-1]:
+            dr = f"{r.draft_accepted / r.draft_generated * 100:.0f}%" if r.draft_generated else "-"
+            gt = r.gen_tps
+            gts = f"{gt:7.1f}" if gt else f"{'-':>7}"
+            L.append(f"  {fts(r.ts):8} {r.rid:>7} {fnum(r.prompt_tokens):>7} {fms(r.prompt_ms):>8} "
+                     f"{fnum(r.prompt_tps, 0):>8} {fnum(r.gen_tokens):>6} {fms(r.gen_ms):>8} {gts} "
+                     f"{dr:>6} {fnum(r.ctx_tokens):>7}")
+        L.append("")
+    if nlogs:
+        L.append(bold("Warnings / errors"))
+        for ts, lvl, text in list(st.logs)[-nlogs:]:
+            col = red if lvl == "E" else yellow
+            L.append(f"  {fts(ts)} {col(lvl)} {text}")
+    L = L[: max(1, height - 1)]
+    L.append(dim(f"q quit  c clear stats  p pause   lines {st.lines:,}  last log {fts(st.last_ts)}"))
+    return [fit(x, width) for x in L]
+
+
+GPU_NAME_SUBS = (
+    (r"^NVIDIA\s+|^AMD\s+|\bGeForce\s+|\bRadeon\s+", ""),
+    (r"\bWorkstation Edition\b", "WS"),
+    (r"\bServer Edition\b", "SE"),
+    (r"\s+", " "),
+)
+GPU_NAME_MAX = 24
+
+
+def short_gpu_name(name):
+    """'NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition' -> 'RTX PRO 6000 Blackwell…'"""
+    for pat, rep in GPU_NAME_SUBS:
+        name = re.sub(pat, rep, name).strip()
+    return name if len(name) <= GPU_NAME_MAX else name[:GPU_NAME_MAX - 1].rstrip() + "…"
+
+
+def gpu_line(g, show_index=False):
+    """Metrics first, name last: a long name is what gets cut on a narrow terminal."""
+    idx, util, used, total, power, temp, name = g
+    bar_w = 20
+    filled = int(used / total * bar_w) if total else 0
+    bar = "█" * filled + "░" * (bar_w - filled)
+    label = f"gpu{idx}" if show_index else "gpu"
+    pw = f"{power:.0f} W" if power is not None else "-"
+    return (f"{dim(label)} {dim('util')} {util:>3.0f}%  {dim('vram')} {cyan(bar)} "
+            f"{used / 1024:.1f}/{total / 1024:.1f} GiB  {dim('power')} {pw}  {dim('temp')} {temp:.0f}°C"
+            f"  {dim(short_gpu_name(name))}")
+
+
+def render_summary(st: State, engine):
+    now = st.now(False)
+    out = [f"{bold(st.engine)}:{st.service}  model {st.meta.get('model', '?')}  lines parsed {st.lines:,}"]
+    if st.first_ts:
+        out.append(f"log span {datetime.fromtimestamp(st.first_ts):%Y-%m-%d %H:%M:%S} .. "
+                   f"{datetime.fromtimestamp(st.last_ts):%Y-%m-%d %H:%M:%S}")
+    if st.metrics_status:
+        out.append(f"metrics endpoint: {st.metrics_status}")
+    out += render_meta(st)
+    span = max(1.0, now - (st.first_ts or now))
+    cols = engine_cols(st, engine, now, span)
+    if len(cols) == 2 and cols[0][1] == cols[1][1]:
+        cols = cols[1:]
+    if cols and cols[0][0].startswith("Last "):
+        cols[0] = (f"Log ({fdur(span)})", cols[0][1], cols[0][2])
+    stats = render_stats(cols, st.meta, 130)
+    if stats:
+        out += [""] + stats
+    for block in (render_http(st, 130), render_counts(st)):
+        if block:
+            out += [""] + block
+    if st.logs:
+        out += ["", bold(f"Warnings / errors: {len(st.logs)}") + " (last 5)"]
+        for ts, lvl, text in list(st.logs)[-5:]:
+            out.append(f"  {fts(ts)} {lvl} {text[:200]}")
+    return "\n".join(out)
+
+
+def stream_line(ev, ts):
+    t = fts(ts)
+    if isinstance(ev, ReqDone):
+        d = f" draft {ev.draft_accepted / ev.draft_generated * 100:.0f}%" if ev.draft_generated else ""
+        return (f"{t} done  req {ev.rid}  prompt {fnum(ev.prompt_tokens)} tok in {fms(ev.prompt_ms)}"
+                f" ({fnum(ev.prompt_tps, 0)} t/s)  gen {fnum(ev.gen_tokens)} tok in {fms(ev.gen_ms)}"
+                f" ({fnum(ev.gen_tps, 1)} t/s){d}  ctx {fnum(ev.ctx_tokens)}")
+    if isinstance(ev, ReqStart):
+        return f"{t} start req {ev.rid}"
+    if isinstance(ev, ReqEnd):
+        return f"{t} end   req {ev.rid} (cancelled, no timings)"
+    if isinstance(ev, Http):
+        return f"{t} http  {ev.status} {ev.endpoint}"
+    if isinstance(ev, ReqProgress):
+        return f"{t} prog  req {ev.rid}  {ev.gen_tokens:,} tok  avg {fnum(ev.tps)} t/s  now {fnum(ev.tps_recent)} t/s"
+    if isinstance(ev, Sample) and ev.value > 0:
+        return f"{t} {ev.name} {ev.value:,.1f}"
+    if isinstance(ev, Gauge):
+        return f"{t} {ev.name} {ev.value:g}{ev.unit}"
+    if isinstance(ev, Meta):
+        return f"{t} {ev.key}: {ev.value}"
+    if isinstance(ev, LogMsg):
+        return f"{t} {ev.level} {ev.text}"
+    return None
+
+
+# --------------------------------------------------------------------------
+# Sources: docker logs of a compose container (follow + reconnect) or a file / stdin.
+# --------------------------------------------------------------------------
+
+TS_RE = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?(Z|[+-]\d\d:?\d\d)?\s")
+PREFIX_RE = re.compile(r"^[\w.\-]+\s+\|\s?")
+
+
+def split_ts(line):
+    """Strip an optional 'service | ' prefix and the docker timestamp."""
+    line = PREFIX_RE.sub("", line, count=1)
+    m = TS_RE.match(line)
+    if not m:
+        return None, line
+    base, frac, tz = m.group(1), (m.group(2) or "")[:7], m.group(3) or "Z"
+    tz = "+00:00" if tz == "Z" else tz
+    try:
+        ts = datetime.fromisoformat(base + frac + tz).timestamp()
+    except ValueError:
+        ts = None
+    return ts, line[m.end():]
+
+
+def containers():
+    """[(container, service, project, image, state)] of all compose containers."""
+    fmt = "\t".join(["{{.Names}}", '{{.Label "com.docker.compose.service"}}',
+                     '{{.Label "com.docker.compose.project"}}', "{{.Image}}", "{{.State}}"])
+    try:
+        r = subprocess.run(["docker", "ps", "-a", "--filter", "label=com.docker.compose.service",
+                            "--format", fmt], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    out = []
+    for ln in r.stdout.splitlines():
+        f = ln.split("\t")
+        if len(f) == 5:
+            out.append(tuple(f))
+    return out
+
+
+def engine_for_image(image):
+    for name, cls in ENGINES.items():
+        if re.search(cls.image_pattern, image, re.I):
+            return name
+    return None
+
+
+def resolve_target(service, engine, project=None):
+    """Return (container, service, engine) or (None, None, None) if nothing fits yet.
+
+    `service` matches a compose service or a container name. Without it, the
+    best running container whose image an engine recognises is chosen.
+    """
+    cands = [c for c in containers() if not project or c[2] == project]
+    if service:
+        for cont, svc, _proj, img, _st in cands:
+            if service in (svc, cont):
+                eng = engine or engine_for_image(img) or (svc if svc in ENGINES else None)
+                return cont, svc, eng
+        return None, None, None
+    best, best_score = (None, None, None), -1
+    for cont, svc, _proj, img, st in cands:
+        eng = engine_for_image(img)
+        if not eng or st != "running" or (engine and eng != engine):
+            continue
+        cls = ENGINES[eng]
+        score = 2 * (svc in cls.default_services) + (eng in svc or eng in cont)
+        if score > best_score:
+            best, best_score = (cont, svc, eng), score
+    return best
+
+
+class Feeder(threading.Thread):
+    """Reads lines into a queue: ('line', ts, msg) / ('status', text) / ('target', svc, eng)."""
+
+    def __init__(self, q, args):
+        super().__init__(daemon=True)
+        self.q, self.args = q, args
+        self.stop = threading.Event()
+        self.proc = None
+
+    def run(self):
+        try:
+            if self.args.file:
+                self.read_file()
+            else:
+                self.follow_docker()
+        finally:
+            self.q.put(("eof",))
+
+    def read_file(self):
+        f = sys.stdin if self.args.file == "-" else open(self.args.file, errors="replace")
+        self.q.put(("status", "reading file"))
+        with f:
+            for line in f:
+                if self.stop.is_set():
+                    return
+                ts, msg = split_ts(line.rstrip("\n"))
+                self.q.put(("line", ts, msg))
+        self.q.put(("status", "end of file"))
+
+    def follow_docker(self):
+        a = self.args
+        last_ts = None
+        first = True
+        target = None
+        while not self.stop.is_set():
+            cont, svc, eng = resolve_target(a.service, a.engine, a.project)
+            if not cont or not eng:
+                self.q.put(("status", "waiting for an LLM service"))
+                if self.stop.wait(3):
+                    return
+                continue
+            if (svc, eng) != target:
+                if target is not None:
+                    last_ts = None  # another service: its own history
+                target = (svc, eng)
+                self.q.put(("target", svc, eng, inspect_container(cont)))
+            cmd = ["docker", "logs", "-t"]
+            if not a.no_follow:
+                cmd.append("-f")
+            if last_ts is not None:
+                since = datetime.fromtimestamp(last_ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+                cmd += ["--since", since]
+            elif a.since:
+                # docker wants Go durations (no 'd'): pass an absolute time instead
+                since = datetime.fromtimestamp(time.time() - a.since_sec, timezone.utc)
+                cmd += ["--since", since.strftime("%Y-%m-%dT%H:%M:%SZ")]
+            else:
+                cmd += ["--tail", str(a.tail)]
+            cmd.append(cont)
+            self.q.put(("status", "replaying" if first else "reconnected"))
+            first = False
+            self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                         text=True, errors="replace", bufsize=1)
+            announced = False
+            for line in self.proc.stdout:
+                if self.stop.is_set():
+                    break
+                ts, msg = split_ts(line.rstrip("\n"))
+                if ts is not None and last_ts is not None and ts <= last_ts:
+                    continue  # duplicate from --since overlap
+                if ts is not None:
+                    last_ts = ts
+                self.q.put(("line", ts, msg))
+                if not announced and ts and time.time() - ts < 5:
+                    announced = True
+                    self.q.put(("status", "following"))
+            self.proc.wait()
+            if a.no_follow:
+                self.q.put(("status", "end of log"))
+                return
+            self.q.put(("status", "service stopped, waiting"))
+            if self.stop.wait(3):
+                return
+
+    def shutdown(self):
+        self.stop.set()
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+
+
+def inspect_container(cont):
+    """{'ips': [...], 'cmd': [...], 'network_mode': str} of a container (best effort)."""
+    fmt = '{{json .Config.Cmd}}|{{.HostConfig.NetworkMode}}|{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}'
+    try:
+        r = subprocess.run(["docker", "inspect", "--format", fmt, cont], capture_output=True, text=True, timeout=10)
+        cmd, mode, ips = r.stdout.strip().split("|", 2)
+        return {"cmd": json.loads(cmd) or [], "network_mode": mode, "ips": ips.split()}
+    except Exception:
+        return {}
+
+
+def fetch_url(url, timeout=4):
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return r.read().decode("utf-8", "replace")
+
+
+class MetricsPoller(threading.Thread):
+    """Fetches an engine's pull endpoint and queues ('metrics', ts, text, error)."""
+
+    def __init__(self, q, interval):
+        super().__init__(daemon=True)
+        self.q, self.interval, self.url = q, interval, None
+        self.wake = threading.Event()
+
+    def set_url(self, url):
+        self.url = url
+        self.wake.set()
+
+    def run(self):
+        while True:
+            url = self.url
+            if url:
+                try:
+                    self.q.put(("metrics", time.time(), fetch_url(url), None))
+                except Exception as e:
+                    self.q.put(("metrics", time.time(), None, f"{type(e).__name__}: {e}"[:80]))
+            self.wake.wait(self.interval)
+            self.wake.clear()
+
+
+class GpuPoller(threading.Thread):
+    def __init__(self, interval=2.0):
+        super().__init__(daemon=True)
+        self.value = None
+        self.interval = interval
+        self.ok = shutil.which("nvidia-smi") is not None
+
+    def run(self):
+        while self.ok:
+            try:
+                r = subprocess.run(["nvidia-smi", "--query-gpu=index,utilization.gpu,memory.used,memory.total,"
+                                    "power.draw,temperature.gpu,name", "--format=csv,noheader,nounits"],
+                                   capture_output=True, text=True, timeout=5)
+                gpus = []
+                for ln in r.stdout.splitlines():
+                    f = [x.strip() for x in ln.split(",", 6)]
+                    if len(f) == 7:
+                        num = [float(x) if re.fullmatch(r"[\d.]+", x) else None for x in f[1:6]]
+                        if None in (num[0], num[1], num[2], num[4]):
+                            continue
+                        gpus.append((f[0], *num, f[6]))
+                self.value = gpus or None
+            except Exception:
+                self.value = None
+            time.sleep(self.interval)
+
+
+# --------------------------------------------------------------------------
+# Main loop
+# --------------------------------------------------------------------------
+
+
+class Screen:
+    def __init__(self):
+        self.fd = sys.stdin.fileno() if sys.stdin.isatty() else None
+        self.old = None
+
+    def __enter__(self):
+        if self.fd is not None:
+            self.old = termios.tcgetattr(self.fd)
+            tty.setcbreak(self.fd)
+        sys.stdout.write("\x1b[?1049h\x1b[?25l")
+        sys.stdout.flush()
+        return self
+
+    def __exit__(self, *exc):
+        sys.stdout.write("\x1b[?25h\x1b[?1049l")
+        sys.stdout.flush()
+        if self.old is not None:
+            termios.tcsetattr(self.fd, termios.TCSADRAIN, self.old)
+
+    def key(self, timeout):
+        if self.fd is None:
+            time.sleep(timeout)
+            return None
+        r, _, _ = select.select([self.fd], [], [], timeout)
+        return os.read(self.fd, 1).decode(errors="ignore") if r else None
+
+    def draw(self, lines):
+        sys.stdout.write("\x1b[H" + "".join(l + "\x1b[K\r\n" for l in lines[:-1]) + lines[-1] + "\x1b[K\x1b[J")
+        sys.stdout.flush()
+
+
+def main():
+    global USE_COLOR
+    ap = argparse.ArgumentParser(
+        description="Live LLM inference metrics parsed from docker compose service logs.",
+        epilog=f"engines: {', '.join(ENGINES)}. Works on any docker compose project on this host.")
+    ap.add_argument("-s", "--service", help="compose service or container to follow (default: the running LLM service)")
+    ap.add_argument("-p", "--project", help="only consider containers of this compose project")
+    ap.add_argument("-e", "--engine", choices=sorted(ENGINES), help="log parser (default: from the image)")
+    ap.add_argument("--since", type=str, help="replay history since e.g. 30m, 2h, 1d (default: --tail)")
+    ap.add_argument("--tail", type=int, default=2000, help="log lines to replay at start (default 2000)")
+    ap.add_argument("-w", "--window", type=parse_duration, default=parse_duration("15m"),
+                    help="window for the rolling stats and sparklines (default 15m)")
+    ap.add_argument("-i", "--interval", type=float, default=1.0, help="redraw interval in seconds (default 1)")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--summary", action="store_true", help="parse the history, print a summary, exit")
+    mode.add_argument("--stream", action="store_true", help="print one line per event instead of the dashboard")
+    ap.add_argument("--file", help="read a saved log file instead of docker ('-' for stdin); needs -e or -s")
+    ap.add_argument("--no-gpu", action="store_true", help="do not poll nvidia-smi")
+    ap.add_argument("--no-metrics", action="store_true", help="do not poll the engine's metrics endpoint (vLLM /metrics)")
+    ap.add_argument("--metrics-url", help="metrics endpoint to poll (default: derived from the container)")
+    ap.add_argument("--metrics-interval", type=float, default=5.0, help="metrics poll interval in seconds (default 5)")
+    ap.add_argument("--no-color", action="store_true", help="disable colours (also NO_COLOR)")
+    args = ap.parse_args()
+
+    if args.since:
+        try:
+            args.since_sec = parse_duration(args.since)
+        except argparse.ArgumentTypeError as e:
+            ap.error(str(e))
+    args.no_follow = args.summary or bool(args.file)
+    USE_COLOR = not (args.no_color or os.environ.get("NO_COLOR") or (args.stream and not sys.stdout.isatty())
+                     or (args.summary and not sys.stdout.isatty()))
+    if args.file and not (args.engine or (args.service in ENGINES)):
+        ap.error("--file needs --engine (or a --service named like an engine)")
+    if args.file and args.since:
+        ap.error("--since does not apply to --file")
+
+    q: queue.Queue = queue.Queue(maxsize=200000)
+    feeder = Feeder(q, args)
+
+    eng_name = args.engine or (args.service if args.service in ENGINES else None)
+    st = State(engine=eng_name or "?", service=args.service or args.file or "auto", window=args.window)
+    engine = ENGINES[eng_name]() if eng_name else None
+    live_mode = not args.no_follow
+    paused = False
+    last_line = [time.monotonic()]
+    poller = MetricsPoller(q, args.metrics_interval)
+    metrics_url = [args.metrics_url if not args.no_metrics else None]
+
+    def handle(item):
+        nonlocal st, engine
+        kind = item[0]
+        if kind == "target":
+            _, svc, eng, info = item
+            if engine is None or eng != st.engine or svc != st.service:
+                st = State(engine=eng, service=svc, window=args.window, stream_status=st.stream_status)
+                engine = ENGINES[eng]()
+                if args.stream:
+                    print(f"--- following {svc} ({eng})", flush=True)
+            if not args.no_metrics:
+                metrics_url[0] = args.metrics_url or engine.metrics_url(info)
+                poller.set_url(metrics_url[0])
+        elif kind == "metrics":
+            _, ts, text, err = item
+            if engine is None:
+                return
+            if err:
+                st.metrics_status = err
+                return
+            evs = engine.ingest_metrics(text, ts)
+            st.metrics_status = "ok" if evs or getattr(engine, "snaps", None) else "no data"
+            for ev in evs:
+                st.apply(ev, ts)
+        elif kind == "status":
+            st.stream_status = item[1]
+            if args.stream:
+                print(f"--- {item[1]}", file=sys.stderr, flush=True)
+        elif kind == "line":
+            _, ts, msg = item
+            last_line[0] = time.monotonic()
+            ts = ts or (time.time() if live_mode else st.last_ts or time.time())
+            st.lines += 1
+            st.last_ts = max(st.last_ts, ts)
+            st.first_ts = st.first_ts or ts
+            if engine is None:
+                return
+            evs = engine.parse(msg, ts)
+            # per-request engines: their samples repeat the request lines
+            per_req = any(isinstance(e, (ReqDone, ReqProgress)) for e in evs)
+            for ev in evs:
+                st.apply(ev, ts)
+                if args.stream and not isinstance(ev, Count) and not (per_req and isinstance(ev, Sample)):
+                    s = stream_line(ev, ts)
+                    if s:
+                        print(s, flush=True)
+
+    def drain(limit=50000):
+        n = 0
+        while n < limit:
+            try:
+                item = q.get_nowait()
+            except queue.Empty:
+                return False
+            if item[0] == "eof":
+                return True
+            handle(item)
+            n += 1
+        return False
+
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    feeder.start()
+
+    if args.summary:
+        while True:
+            item = q.get()
+            if item[0] == "eof":
+                break
+            handle(item)
+        if not st.lines:
+            print("no log lines (is the service known? try -s SERVICE)", file=sys.stderr)
+            return 1
+        if metrics_url[0] and not args.file:
+            try:
+                handle(("metrics", time.time(), fetch_url(metrics_url[0]), None))
+            except Exception as e:
+                handle(("metrics", time.time(), None, f"{type(e).__name__}: {e}"[:80]))
+        print(render_summary(st, engine))
+        return 0
+
+    if args.stream:
+        try:
+            while True:
+                item = q.get()
+                if item[0] == "eof":
+                    break
+                handle(item)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            feeder.shutdown()
+        return 0
+
+    if not sys.stdout.isatty():
+        ap.error("the dashboard needs a terminal; use --stream or --summary")
+
+    poller.start()
+    gpu = GpuPoller()
+    if not args.no_gpu and gpu.ok:
+        gpu.start()
+
+    ended = False
+    try:
+        with Screen() as scr:
+            next_draw = 0.0
+            while True:
+                if not ended:
+                    ended = drain()
+                if (st.stream_status in ("replaying", "reconnected") and live_mode
+                        and time.monotonic() - last_line[0] > 1.5):
+                    st.stream_status = "following"  # history consumed, log idle
+                now = time.monotonic()
+                if now >= next_draw and not paused:
+                    size = shutil.get_terminal_size((120, 40))
+                    scr.draw(render_dashboard(st, engine, gpu.value if not args.no_gpu else None,
+                                              live_mode, size.columns, size.lines, paused))
+                    next_draw = now + args.interval
+                k = scr.key(0.1)
+                if k in ("q", "Q", "\x1b"):
+                    break
+                if k in ("c", "C"):
+                    st.clear()
+                    next_draw = 0
+                if k in ("p", "P"):
+                    paused = not paused
+                    size = shutil.get_terminal_size((120, 40))
+                    scr.draw(render_dashboard(st, engine, gpu.value, live_mode, size.columns, size.lines, paused))
+    except KeyboardInterrupt:
+        pass
+    finally:
+        feeder.shutdown()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

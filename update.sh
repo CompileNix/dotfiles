@@ -471,7 +471,6 @@ echo "create default ~/.zshrc.env"
 cat << EOF | tee $HOME/.zshrc.env >/dev/null
 # ENABLE_ZSH_ASYNC_UPDATE_CHECK=true
 # ENABLE_ZSH_AUTOSUGGEST=true
-# ENABLE_ZSH_ENV_FILE_SOURCE=true
 # ENABLE_ZSH_RANDOM_ALIAS_ON_START=false
 # ENABLE_ZSH_SPACESHIP_PROMPT=false
 # ENABLE_ZSH_SYNTAX_HIGHLIGHTING=true

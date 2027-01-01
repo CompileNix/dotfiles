@@ -77,7 +77,6 @@ export On_Intense_White='\033[0;107m'
 
 export ENABLE_ZSH_ASYNC_UPDATE_CHECK=true
 export ENABLE_ZSH_AUTOSUGGEST=true
-export ENABLE_ZSH_ENV_FILE_SOURCE=true
 export ENABLE_ZSH_RANDOM_ALIAS_ON_START=false
 export ENABLE_ZSH_SPACESHIP_PROMPT=false
 export ENABLE_ZSH_SYNTAX_HIGHLIGHTING=true
@@ -1388,21 +1387,6 @@ EOF
 
     echo -ne "\033]0;$1\007"
 }
-
-function my-chpwd {
-    if [ -n "$1" ]; then
-        cat << EOF
-This function is invoked every time you switch to a new directory.
-
-The following things do run here (in that order):
-- if file "./.nvmrc" exists run "use-fnm"
-
-Usage: none
-EOF
-        return 1
-    fi
-}
-chpwd_functions=(${chpwd_functions[@]} "my-chpwd")
 
 export COMPOSE_BAKE=true
 

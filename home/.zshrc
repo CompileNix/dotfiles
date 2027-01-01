@@ -1323,7 +1323,7 @@ if which tmux &> /dev/null
     fi
 fi
 
-[ -r ~/.ssh/config ] && _ssh_config=($(cat ~/.ssh/config | sed -ne 's/Host[=\t ]//p')) || _ssh_config=()
+[ -r ~/.ssh/config ] && _ssh_config=($(sed -nE '/^Host [^*#]/ { s/^Host[ \t]*//p }' ~/.ssh/config)) || _ssh_config=()
 # [ -r /etc/ssh/ssh_known_hosts ] && _global_ssh_hosts=(${${${${(f)"$(</etc/ssh/ssh_known_hosts)"}:#[\|]*}%%\ *}%%,*}) || _global_ssh_hosts=()
 #[ -r ~/.ssh/known_hosts ] && _ssh_hosts=(${${${${(f)"$(<$HOME/.ssh/known_hosts)"}:#[\|]*}%%\ *}%%,*}) || _ssh_hosts=()
 #[ -r /etc/hosts ] && : ${(A)_etc_hosts:=${(s: :)${(ps:\t:)${${(f)~~"$(</etc/hosts)"}%%\#*}##[:blank:]#[^[:blank:]]#}}} || _etc_hosts=()
@@ -1577,8 +1577,8 @@ zstyle ':completion:*:manuals.(^1*)' insert-sections true
 
 # SSH/SCP/RSYNC
 zstyle ':completion:*:(ssh|scp|rsync):*' tag-order 'hosts:-host:host hosts:-domain:domain hosts:-ipaddr:ip\ address *'
-zstyle ':completion:*:(scp|rsync):*' group-order users files all-files hosts-domain hosts-host hosts-ipaddr
-zstyle ':completion:*:ssh:*' group-order users hosts-domain hosts-host users hosts-ipaddr
+zstyle ':completion:*:(scp|rsync):*' group-order files all-files hosts-domain hosts-host hosts-ipaddr
+zstyle ':completion:*:ssh:*' group-order hosts-domain hosts-host hosts-ipaddr
 zstyle ':completion:*:(ssh|scp|rsync):*:hosts-host' ignored-patterns '*(.|:)*' loopback ip6-loopback localhost ip6-localhost broadcasthost
 zstyle ':completion:*:(ssh|scp|rsync):*:hosts-domain' ignored-patterns '<->.<->.<->.<->' '^[-[:alnum:]]##(.[-[:alnum:]]##)##' '*@*'
 zstyle ':completion:*:(ssh|scp|rsync):*:hosts-ipaddr' ignored-patterns '^(<->.<->.<->.<->|(|::)([[:xdigit:].]##:(#c,2))##(|%*))' '127.0.0.<->' '255.255.255.255' '::1' 'fe80::*'
@@ -1595,16 +1595,6 @@ zstyle ':completion:*' use-cache yes
 if [ ! -d "$HOME/.zcache" ]; then mkdir -p "$HOME/.zcache"; fi
 zstyle ':completion:*' cache-path "$HOME/.zcache"
 
-# Don't complete uninteresting users
-zstyle ':completion:*:*:*:users' ignored-patterns \
-    adm amanda apache at avahi avahi-autoipd beaglidx bin cacti canna \
-    clamav daemon dbus distcache dnsmasq dovecot fax ftp games gdm \
-    gkrellmd gopher hacluster haldaemon halt hsqldb ident junkbust kdm \
-    ldap lp mail mailman mailnull man messagebus  mldonkey mysql nagios \
-    named netdump news nfsnobody nobody nscd ntp nut nx obsrun openvpn \
-    operator pcap polkitd postfix postgres privoxy pulse pvm quagga radvd \
-    rpc rpcuser rpm rtkit scard shutdown squid sshd statd svn sync tftp \
-    usbmux uucp vcsa wwwrun xfs '_*'
 # ... unless we really want to.
 zstyle '*' single-ignored show
 

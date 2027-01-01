@@ -17,7 +17,8 @@ except:
     print('INFO: Could not load optional python module "rich".')
 
 os.chdir('./home/')
-folders = list(Path('.').rglob('.'))
+# since python 3.13 rglob('.') also returns files
+folders = [path for path in Path('.').rglob('.') if path.is_dir()]
 os.chdir('..')
 
 home_path = f'{os.getenv("HOME")}'

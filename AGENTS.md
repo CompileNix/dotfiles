@@ -24,8 +24,6 @@ machine-local files below.
 - It leaves a dangling link in `~` when you delete or rename a file here.
   Remove that link by hand. For other machines, add a cleanup to the "remove
   old stuff" part of `update.sh`.
-- Known bug on Python 3.13 and later: it creates an empty directory for each
-  file it skips, for example `~/.tmux.conf_v1/`.
 
 ## Machine-local files, not in git
 

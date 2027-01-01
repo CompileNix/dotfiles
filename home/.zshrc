@@ -1401,18 +1401,6 @@ Usage: none
 EOF
         return 1
     fi
-
-    if [[ -f ".nvmrc" ]] && [[ -f "$HOME/.fnm/fnm" ]]; then
-        echo "./.nvmrc is present and fnm is installed. Loading node version..."
-        enable-fnm
-        use-fnm
-    fi
-
-    if [[ "$ENABLE_ZSH_ENV_FILE_SOURCE" = "true" ]] && [[ -f ".env" ]]; then
-        echo -e "ENABLE_ZSH_ENV_FILE_SOURCE is set to \"true\". running \"source .env\""
-        source .env
-        echo -e "\"source .env\" complete"
-    fi
 }
 chpwd_functions=(${chpwd_functions[@]} "my-chpwd")
 

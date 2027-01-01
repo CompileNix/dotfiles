@@ -134,6 +134,21 @@ then
     unfunction precmd
     unfunction preexec
     PS1='$ '
+
+    # Rust
+    if [ -f "$HOME/.cargo/env" ]; then
+        source "$HOME/.cargo/env"
+    fi
+
+    source "$HOME/.zshrc_include"
+    if [ ! -d "$HOME/.zshrc.d" ]; then
+        mkdir "$HOME/.zshrc.d"
+        touch "$HOME/.zshrc.d/00-defaults.sh"
+    fi
+    for incl in $HOME/.zshrc.d/*.sh; do
+        source "$incl"
+    done
+
     return
 fi
 

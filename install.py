@@ -127,6 +127,15 @@ for folder in folders:
 
     filenames = next(os.walk(f'./home/{folder}'), (None, None, []))[2]
     for filename in filenames:
+        # remove the empty directory an older version created in place of this file,
+        # rmdir refuses anything that has content
+        if os.path.isdir(f'{destination_path}/{filename}') and not os.path.islink(f'{destination_path}/{filename}'):
+            try:
+                os.rmdir(f'{destination_path}/{filename}')
+                print(f'removed empty directory "{destination_path}/{filename}"')
+            except OSError as error:
+                print(f'could not remove directory "{destination_path}/{filename}": {error}')
+
         if f'{destination_path}/{filename}'.endswith('/.Xresources') or \
             f'{destination_path}/{filename}'.endswith('/.xinitrc') or \
             f'{destination_path}/{filename}'.endswith('/.xinitrc_reset') or \

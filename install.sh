@@ -21,11 +21,27 @@ if [[ ${condition_for_install} -eq 0 ]]; then
         pushd "$HOME/dotfiles" >/dev/null
             ./update.sh
         popd >/dev/null
-        if [[ $EUID -eq 0 ]]; then
-            chsh -s "$(which zsh)"
+        zsh_path="$(which zsh)"
+        user_name="$(id -un)"
+        current_shell="$(getent passwd "$user_name" 2>/dev/null | cut -d: -f7)"
+        current_shell="${current_shell:-$SHELL}"
+        if [[ "${current_shell##*/}" == "zsh" ]]; then
+            echo "default shell of $user_name is already $current_shell"
         else
-            echo "you are not root, so you are not allowed to change your own shell to zsh"
-            echo "retry with: sudo chsh -s \"\$(which zsh)\" "\$USER""
+            echo "default shell of $user_name is ${current_shell:-unknown}"
+            # no answer (enter, or no input available) means yes
+            answer=""
+            read -r -p "Switch it to $zsh_path? [Y/n] " answer || true
+            case "$answer" in
+                ""|[Yy]*)
+                    if ! chsh -s "$zsh_path"; then
+                        echo "could not change the default shell, retry with: sudo chsh -s \"$zsh_path\" \"$user_name\""
+                    fi
+                    ;;
+                *)
+                    echo "keeping ${current_shell:-the current shell}"
+                    ;;
+            esac
         fi
     popd >/dev/null
 else
